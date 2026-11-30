@@ -1,7 +1,7 @@
 #include "projection.hpp"
 #include <chrono>
 #include <iostream>
-#include <thread>
+#include <windows.h>
 
 int main(int argc, char **argv) {
     const bool generated = !(argc == 2 && std::string(argv[1]) == "--devices");
@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
             supervisor.poll([&](auto &type, auto &data) { relay(client, type, data); });
             if (supervisor.videoFrames() >= frames && supervisor.audioBuffers() >= 10)
                 break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            Sleep(5);
         }
         std::cout << supervisor.videoFrames() << " video frames, " << supervisor.audioBuffers()
                   << " audio buffers\n";
