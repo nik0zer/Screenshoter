@@ -124,7 +124,7 @@ func (e *endpoint) begin(conn net.Conn, address string) bool {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.next++
-	s := &session{id: e.next, cancel: cancel, conn: conn, approved: make(chan bool, 1), out: make(chan string, 16)}
+	s := &session{id: e.next, cancel: cancel, conn: conn, approved: make(chan bool, 1), out: make(chan string, 256)}
 	e.active = s
 	go func() {
 		err := e.serve(ctx, s, conn, address)

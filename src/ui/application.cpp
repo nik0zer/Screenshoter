@@ -231,12 +231,12 @@ struct Application {
                 peerIP = wide(data);
                 idle();
             } else if (kind == "closed") {
-                bool showError = connecting && !client() && !data.empty();
+                bool showError = (linked || connecting) && !client() && !data.empty();
                 linked = false;
                 connecting = false;
                 resetMedia();
                 if (showError)
-                    label(L"Не удалось подключиться: " + wide(data));
+                    label(L"Соединение закрыто: " + wide(data));
             } else if (kind == "message" && linked)
                 message(data);
         }
