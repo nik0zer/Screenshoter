@@ -38,11 +38,16 @@ func TestPairReconnectAndRejectUnknownKey(t *testing.T) {
 	}
 	defer client.listener.Close()
 	address := client.listener.Addr().String()
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt == 2 {
+			if err := client.forget(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if !viewer.begin(nil, address) {
 			t.Fatal("busy")
 		}
-		if attempt == 0 {
+		if attempt != 1 {
 			a, b := waitKind(t, client, "pair"), waitKind(t, viewer, "pair")
 			if a.value != b.value {
 				t.Fatal("pairing codes differ")

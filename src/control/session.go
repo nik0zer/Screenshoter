@@ -188,8 +188,22 @@ func (e *endpoint) serve(ctx context.Context, s *session, raw net.Conn, address 
 	if (!fresh && err != nil) || (!fresh && string(pin) != key) {
 		return errors.New("unknown peer key")
 	}
-	raw.SetDeadline(time.Now().Add(65 * time.Second))
+	// If either side forgot the pairing, both people need to see the new code.
+	var flags [1]byte
 	if fresh {
+		flags[0] = 1
+	}
+	if _, err = conn.Write(flags[:]); err != nil {
+		return err
+	}
+	if _, err = io.ReadFull(conn, flags[:]); err != nil {
+		return err
+	}
+	if flags[0] > 1 {
+		return errors.New("invalid pairing state")
+	}
+	raw.SetDeadline(time.Now().Add(65 * time.Second))
+	if fresh || flags[0] == 1 {
 		code, err := state.ExportKeyingMaterial("Screenshoter pairing code", nil, 4)
 		if err != nil {
 			return err
@@ -293,14 +307,29 @@ func readFrame(r io.Reader) (string, error) {
 	_, err := io.ReadFull(r, data)
 	return string(data), err
 }
+func (s *session) stop() {
+	s.cancel()
+	if s.conn != nil {
+		s.conn.Close()
+	}
+}
+func (e *endpoint) forget() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.active != nil {
+		e.active.stop()
+	}
+	err := os.Remove(filepath.Join(e.dir, "paired.key"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
 func (e *endpoint) closeSession(id int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if s := e.active; s != nil && (id == 0 || id == s.id) {
-		s.cancel()
-		if s.conn != nil {
-			s.conn.Close()
-		}
+		s.stop()
 	}
 }
 func (e *endpoint) approve(id int, yes bool) {

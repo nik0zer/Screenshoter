@@ -60,9 +60,7 @@ func ControlClose(id C.int) { control.closeSession(int(id)) }
 
 //export ControlForget
 func ControlForget() C.int {
-	control.closeSession(0)
-	err := os.Remove(filepath.Join(control.dir, "paired.key"))
-	if err != nil && !os.IsNotExist(err) {
+	if control.forget() != nil {
 		return 0
 	}
 	return 1
