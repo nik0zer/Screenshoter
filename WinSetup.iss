@@ -55,7 +55,7 @@ Source: "scripts\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "scripts\uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{commondesktop}\Screenshoter Client"; Filename: "{app}\bin\ScreenshoterClient.exe"; HotKey: "ctrl+shift+]"; Components: client
+Name: "{commondesktop}\Screenshoter Client"; Filename: "{app}\bin\ScreenshoterClient.exe"; Components: client
 Name: "{group}\Screenshoter Client"; Filename: "{app}\bin\ScreenshoterClient.exe"; Components: client
 Name: "{commondesktop}\Screenshoter Supervisor"; Filename: "{app}\bin\ScreenshoterSupervisor.exe"; Components: supervisor
 Name: "{group}\Screenshoter Supervisor"; Filename: "{app}\bin\ScreenshoterSupervisor.exe"; Components: supervisor

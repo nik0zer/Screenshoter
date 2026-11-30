@@ -14,6 +14,14 @@ function Set-ProjectionRule($Name, $Program, $Protocol, $Port) {
     New-NetFirewallRule @settings | Out-Null
 }
 if ($Client) {
+    # ISCC's text parser cannot represent VK_OEM_6 on all keyboard layouts.
+    $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+    $shortcutName = 'Screenshoter Client.lnk'
+    $shell = New-Object -ComObject Shell.Application
+    $shortcut = $shell.NameSpace($desktop).ParseName($shortcutName).GetLink
+    $shortcut.Hotkey = 0x03DD  # Ctrl + Shift + VK_OEM_6 (right bracket)
+    $shortcut.Save((Join-Path $desktop $shortcutName))
+
     $clientExe = Join-Path $PSScriptRoot 'bin\ScreenshoterClient.exe'
     Set-ProjectionRule 'Client.Control' $clientExe TCP 49372
     Set-ProjectionRule 'Client.Media' $clientExe UDP Any
