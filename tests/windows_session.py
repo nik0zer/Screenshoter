@@ -12,6 +12,8 @@ import time
 ui = c.WinDLL("user32", use_last_error=True)
 callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 ui.EnumWindows.argtypes = [callback, w.LPARAM]
+ui.FindWindowExW.argtypes = [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]
+ui.FindWindowExW.restype = w.HWND
 ui.EnumChildWindows.argtypes = [w.HWND, callback, w.LPARAM]
 ui.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 ui.GetDlgItem.argtypes = [w.HWND, c.c_int]
@@ -44,7 +46,7 @@ def windows(pid, class_name, parent=None):
         ui.GetWindowThreadProcessId(h, c.byref(owner))
         buf = c.create_unicode_buffer(128)
         ui.GetClassNameW(h, buf, len(buf))
-        if owner.value == pid and buf.value.lower() == class_name.lower():
+        if owner.value == pid and (class_name is None or buf.value.lower() == class_name.lower()):
             found.append(h)
         return True
     if parent:
@@ -69,13 +71,27 @@ def click(h):
     message(h, 0x202, 0, 0x00090009)
 
 
-def scenario(path, env):
+def scenario(path, env, capture_png=True):
     client = subprocess.Popen([path / "ScreenshoterClient.exe", "--test-source"], env=env)
     viewer = subprocess.Popen([path / "ScreenshoterSupervisor.exe"], env=env)
     try:
-        cw = wait(lambda: windows(client.pid, "ScreenshoterClient"), "client startup")[0]
+        def receiver():
+            h = ui.FindWindowExW(w.HWND(-3), None, "ScreenshoterClient", None)
+            owner = w.DWORD()
+            if h:
+                ui.GetWindowThreadProcessId(h, c.byref(owner))
+            return h if owner.value == client.pid else None
+
+        def client_has_no_windows():
+            assert not any(ui.IsWindowVisible(h) for h in windows(client.pid, None)), "client opened a window"
+            assert not ui.IsWindowVisible(cw)
+
+        cw = wait(receiver, "client message receiver")
+        client_has_no_windows()
         vw = wait(lambda: windows(viewer.pid, "ScreenshoterSupervisor"), "viewer startup")[0]
         def snapshot():
+            if not capture_png:
+                return  # Win32 screen DCs are unavailable on an inactive desktop.
             folder = Path(env["LOCALAPPDATA"]) / "test-png"
             before = set(folder.glob("*.png"))
             message(cw, 0x312, 1)
@@ -88,23 +104,22 @@ def scenario(path, env):
         edit = wait(lambda: windows(viewer.pid, "Edit", vw), "address input")[0]
         host = c.create_unicode_buffer("127.0.0.1")
         message(edit, 12, 0, c.addressof(host))
-        message(cw, 0x111, 105)  # open a local pairing window
+        message(cw, 0x111, 105)  # enable first pairing for 90 seconds
         ui.PostMessageW(vw, 0x111, 101, 0)
-        dialogs = [wait(lambda p=p: windows(p.pid, "#32770"), "pairing dialog")[0] for p in (client, viewer)]
-        codes = []
-        for p, dialog in zip((client, viewer), dialogs):
-            prompt = " ".join(text(h) for h in windows(p.pid, "Static", dialog))
-            match = re.search(r"\b\d{6}\b", prompt)
-            if not match: raise AssertionError(prompt)
-            codes.append(match.group())
-        assert codes[0] == codes[1]
-        for dialog in dialogs: ui.PostMessageW(dialog, 0x111, 6, 0)
+        dialog = wait(lambda: windows(viewer.pid, "#32770"), "supervisor pairing dialog")[0]
+        prompt = " ".join(text(h) for h in windows(viewer.pid, "Static", dialog))
+        code = re.search(r"\b\d{6}\b", prompt)
+        assert code, prompt
+        wait(lambda: code.group() in text(cw), "matching code in client tray status")
+        client_has_no_windows()
+        message(cw, 0x111, 108)  # approve the pending peer through the client tray command
+        ui.PostMessageW(dialog, 0x111, 6, 0)
         start = ui.GetDlgItem(vw, 103)
         stop = ui.GetDlgItem(vw, 104)
         wait(lambda: ui.IsWindowVisible(start), "connected")
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "first decoded video frame")
-        assert ui.IsWindowVisible(cw), "sharing indicator missing"
+        client_has_no_windows()
         snapshot()
         click(stop)
         time.sleep(ui.GetDoubleClickTime()/1000 + .1)
@@ -121,6 +136,7 @@ def scenario(path, env):
         click(stop); click(stop)
         wait(lambda: ui.IsWindowVisible(start) and not ui.IsWindowVisible(cw), "stop and return to connected")
         snapshot()
+        client_has_no_windows()
         message(cw, 0x312, 2)  # normal Ctrl+Shift+Z command
         wait(lambda: ui.IsWindowVisible(stop), "client hotkey restart")
         message(cw, 0x312, 2)
@@ -129,7 +145,8 @@ def scenario(path, env):
         wait(lambda: ui.IsWindowVisible(edit), "disconnect")
         message(vw, 0x111, 101)
         wait(lambda: ui.IsWindowVisible(start), "pinned reconnect")
-        print("PASS: paired, projected, dragged Stop, double-click stop, hotkey restart/stop, reconnected")
+        client_has_no_windows()
+        print("PASS: no client windows, paired, projected, dragged Stop, double-click stop, hotkey restart/stop, reconnected")
     except Exception:
         for p in (client,viewer):
             for name in ("ScreenshoterClient","ScreenshoterSupervisor","#32770"):
@@ -145,4 +162,4 @@ def scenario(path, env):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="screenshoter-test-") as temp:
         env = dict(os.environ, LOCALAPPDATA=temp)
-        scenario(Path(sys.argv[1]).resolve(), env)
+        scenario(Path(sys.argv[1]).resolve(), env, "--inactive-desktop" not in sys.argv[2:])

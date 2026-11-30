@@ -9,7 +9,7 @@ AppPublisher=Screenshoter
 DefaultDirName={autopf}\Screenshoter Projection
 DefaultGroupName=Screenshoter Projection
 PrivilegesRequired=admin
-MinVersion=10.0
+MinVersion=10.0.18362
 OutputDir=build
 OutputBaseFilename=screenshoter-windows-setup-{#MyAppVersion}
 Compression=lzma2/fast
@@ -26,8 +26,8 @@ en.ClientRole=Client — share screen, microphone and playback
 ru.ClientRole=Клиент — передача экрана, микрофона и системного звука
 en.SupervisorRole=Supervisor — view a paired client
 ru.SupervisorRole=Супервайзер — просмотр демонстрации
-en.SharingConsent=While Screenshoter Client is running, your paired supervisor can start sharing your screen, microphone and system audio. Pairing requires a matching code on both PCs. The client shows an indicator with a Stop button throughout sharing.
-ru.SharingConsent=Пока Screenshoter Client запущен, сопряжённый супервайзер может включить передачу экрана, микрофона и системного звука. При первом сопряжении сверьте код на обоих ПК. Во время показа на клиенте виден индикатор с кнопкой остановки.
+en.SharingConsent=While Screenshoter Client is running, your paired supervisor can start sharing your screen, microphone and system audio. Pairing requires a matching code on both PCs. Windows outlines the captured display. You can stop sharing from the client tray menu or with Ctrl+Shift+Z.
+ru.SharingConsent=Пока Screenshoter Client запущен, сопряжённый супервайзер может включить передачу экрана, микрофона и системного звука. При первом сопряжении сверьте код на обоих ПК. Windows показывает рамку захваченного экрана. Остановить показ можно из меню трея клиента или сочетанием Ctrl+Shift+Z.
 
 [Types]
 Name: "client"; Description: "Client"

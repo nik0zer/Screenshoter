@@ -9,7 +9,7 @@
 #include <string>
 
 namespace {
-enum { Connect = 101, Disconnect, Start, Stop, Pair, Forget, Quit };
+enum { Connect = 101, Disconnect, Start, Stop, Pair, Forget, Quit, AllowPair, RejectPair };
 constexpr UINT TrayMessage = WM_APP + 1;
 std::wstring wide(const std::string &text) {
     if (text.empty())
@@ -28,8 +28,7 @@ std::string word(std::string &text) {
 
 struct Application {
     HINSTANCE instance{};
-    HWND window{}, status{}, address{}, connect{}, disconnect{}, start{}, video{}, stop{}, localStop{},
-        forget{};
+    HWND window{}, status{}, address{}, connect{}, disconnect{}, start{}, video{}, stop{}, forget{};
     bool (*snapshot)(bool) = nullptr;
     Projection media;
     NOTIFYICONDATAW tray{};
@@ -37,7 +36,8 @@ struct Application {
     bool connecting = false, linked = false, busy = false, synthetic = false, guiReady = false;
     int session = 0, run = 0, sequence = 0;
     ULONGLONG pairingUntil = 0, startedAt = 0;
-    std::wstring peerIP;
+    std::wstring peerIP, pendingPeer;
+    int pairingSession = 0;
     std::string warning;
     bool client() const { return snapshot != nullptr; }
     HWND widget(const wchar_t *cls, const wchar_t *label, int id, DWORD style, int x, int y, int width,
@@ -48,28 +48,22 @@ struct Application {
         return h;
     }
     void label(const std::wstring &message) {
-        SetWindowTextW(status, message.c_str());
+        SetWindowTextW(client() ? window : status, message.c_str());
         if (client() && tray.cbSize) {
-            wcsncpy_s(tray.szTip, message.c_str(), _TRUNCATE);
+            tray.hIcon = LoadIcon(nullptr, run ? IDI_WARNING : IDI_APPLICATION);
+            auto tip = L"Screenshoter · " + message;
+            wcsncpy_s(tray.szTip, tip.c_str(), _TRUNCATE);
             Shell_NotifyIconW(NIM_MODIFY, &tray);
         }
     }
     void notice(const std::wstring &message) {
-        if (!client()) {
+        if (client() && run)
+            label(L"Идёт показ экрана и звука · " + peerIP + L" · " + message);
+        else
             label(message);
-            return;
-        }
-        auto info = tray;
-        info.uFlags = NIF_INFO;
-        wcscpy_s(info.szInfoTitle, L"Screenshoter Client");
-        wcsncpy_s(info.szInfo, message.c_str(), _TRUNCATE);
-        info.dwInfoFlags = NIIF_INFO;
-        Shell_NotifyIconW(NIM_MODIFY, &info);
     }
     void idle() {
-        if (client())
-            ShowWindow(window, SW_HIDE);
-        else {
+        if (!client()) {
             ShowWindow(video, SW_HIDE);
             ShowWindow(stop, SW_HIDE);
             ShowWindow(status, SW_SHOW);
@@ -140,13 +134,7 @@ struct Application {
         }
         run = ++sequence;
         startedAt = GetTickCount64();
-        label(L"Идёт демонстрация  ·  экран, микрофон и системный звук  ·  " + peerIP);
-        SetWindowPos(window, HWND_TOPMOST, 0, 0, 560, 118, SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        if (!IsWindowVisible(window)) {
-            fail("Cannot display sharing indicator");
-            return;
-        }
-        UpdateWindow(window);
+        label(L"Идёт показ экрана, микрофона и звука ПК · " + peerIP);
         if (!send("state " + std::to_string(run) + " starting")) {
             resetMedia();
             return;
@@ -217,16 +205,19 @@ struct Application {
         }
     }
     void pair(int id, const std::string &info) {
-        if (client() && GetTickCount64() > pairingUntil) {
-            ControlApprove(id, 0);
+        if (client()) {
+            if (!pairingUntil || GetTickCount64() > pairingUntil) {
+                ControlApprove(id, 0);
+                return;
+            }
+            pairingUntil = 0;
+            pairingSession = id;
+            pendingPeer = wide(info);
+            label(L"Сопряжение · " + pendingPeer);
             return;
         }
-        pairingUntil = 0;
-        std::wstring prompt =
-            L"Сверьте шестизначный код на обоих ПК. Адрес второй стороны и код:\n\n" + wide(info) + L"\n\n";
-        prompt += client() ? L"Разрешить этому супервайзеру включать показ экрана, микрофона и системного "
-                             L"звука, пока Screenshoter Client запущен?"
-                           : L"Запомнить этот клиент для последующих подключений?";
+        std::wstring prompt = L"Сверьте код с меню клиента в трее. Адрес клиента и код:\n\n" + wide(info) +
+                              L"\n\nЗапомнить этот клиент для последующих подключений?";
         bool yes = MessageBoxW(window, prompt.c_str(), L"Screenshoter · Сопряжение",
                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES;
         ControlApprove(id, yes);
@@ -251,10 +242,14 @@ struct Application {
             } else if (kind == "connected") {
                 linked = true;
                 connecting = false;
+                pairingSession = 0;
+                pendingPeer.clear();
                 sequence = 0;
                 peerIP = wide(data);
                 idle();
             } else if (kind == "closed") {
+                pairingSession = 0;
+                pendingPeer.clear();
                 bool showError = (linked || connecting) && !client() && !data.empty();
                 linked = false;
                 connecting = false;
@@ -294,7 +289,16 @@ struct Application {
     }
     void trayMenu() {
         HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, Pair, L"Сопряжение нового супервайзера…");
+        int displayedSession = pairingSession;
+        if (displayedSession) {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"Сверьте код · " + pendingPeer).c_str());
+            AppendMenuW(menu, MF_STRING, AllowPair,
+                        L"Разрешить этому супервайзеру показ экрана, микрофона и звука");
+            AppendMenuW(menu, MF_STRING, RejectPair, L"Отклонить сопряжение");
+        } else {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, tray.szTip);
+            AppendMenuW(menu, MF_STRING, Pair, L"Сопряжение нового супервайзера…");
+        }
         AppendMenuW(menu, MF_STRING, Forget, L"Отозвать доступ супервайзера");
         if (run)
             AppendMenuW(menu, MF_STRING, Stop, L"Остановить демонстрацию");
@@ -304,6 +308,8 @@ struct Application {
         SetForegroundWindow(window);
         int action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, window, nullptr);
         DestroyMenu(menu);
+        if ((action == AllowPair || action == RejectPair) && displayedSession != pairingSession)
+            return;
         if (action)
             command(action);
     }
@@ -332,13 +338,22 @@ struct Application {
         case Stop:
             stopProjection();
             break;
+        case AllowPair:
+        case RejectPair:
+            if (client() && pairingSession) {
+                ControlApprove(pairingSession, action == AllowPair);
+                pairingSession = 0;
+                pendingPeer.clear();
+                label(L"Ожидание подключения");
+            }
+            break;
         case Pair:
             pairingUntil = GetTickCount64() + 90000;
             notice(L"В течение 90 секунд подключитесь с супервайзера и сверьте код.");
             break;
         case Forget:
-            if (MessageBoxW(window, L"Завершить соединение и удалить сохранённое сопряжение?",
-                            L"Screenshoter", MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+            if (client() || MessageBoxW(window, L"Завершить соединение и удалить сохранённое сопряжение?",
+                                        L"Screenshoter", MB_YESNO | MB_DEFBUTTON2) == IDYES) {
                 stopProjection();
                 bool ok = ControlForget();
                 linked = false;
@@ -353,9 +368,7 @@ struct Application {
         }
     }
     bool setup() {
-        status = widget(L"STATIC", L"", 0, WS_VISIBLE, 18, 16, 560, 26);
         if (client()) {
-            localStop = widget(L"BUTTON", L"Остановить", Stop, WS_VISIBLE | WS_TABSTOP, 18, 45, 135, 28);
             tray.cbSize = sizeof(tray);
             tray.hWnd = window;
             tray.uID = 1;
@@ -363,13 +376,17 @@ struct Application {
             tray.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
             tray.uCallbackMessage = TrayMessage;
             wcscpy_s(tray.szTip, L"Screenshoter Client");
-            if (!Shell_NotifyIconW(NIM_ADD, &tray))
-                return false;
+            if (!Shell_NotifyIconW(NIM_ADD, &tray)) {
+                if (!synthetic)
+                    return false;
+                tray.cbSize = 0; // A private test desktop has no Explorer notification area.
+            }
             UINT mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
             if (!RegisterHotKey(window, 1, mods, VK_OEM_7) || !RegisterHotKey(window, 2, mods, 'Z') ||
                 !RegisterHotKey(window, 3, mods, VK_OEM_COMMA))
                 return false;
         } else {
+            status = widget(L"STATIC", L"", 0, WS_VISIBLE, 18, 16, 560, 26);
             address = widget(L"EDIT", L"", 0, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 18, 54, 190, 32);
             SendMessageW(address, 0x1501, TRUE, reinterpret_cast<LPARAM>(L"IP клиента"));
             connect = widget(L"BUTTON", L"Подключиться", Connect, WS_TABSTOP, 220, 54, 145, 32);
@@ -463,8 +480,9 @@ int RunApplication(HINSTANCE instance, int show, bool (*snapshot)(bool)) {
         snapshot && std::wstring(GetCommandLineW()).find(L" --test-source") != std::wstring::npos;
     GError *error = nullptr;
     if (!gst_init_check(nullptr, nullptr, &error)) {
-        MessageBoxW(nullptr, wide(error ? error->message : "GStreamer initialization failed").c_str(),
-                    L"Screenshoter", MB_ICONERROR);
+        if (!snapshot)
+            MessageBoxW(nullptr, wide(error ? error->message : "GStreamer initialization failed").c_str(),
+                        L"Screenshoter", MB_ICONERROR);
         if (error)
             g_error_free(error);
         CloseHandle(singleton);
@@ -477,16 +495,18 @@ int RunApplication(HINSTANCE instance, int show, bool (*snapshot)(bool)) {
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     wc.lpszClassName = snapshot ? L"ScreenshoterClient" : L"ScreenshoterSupervisor";
     RegisterClassW(&wc);
-    auto h = CreateWindowExW(snapshot ? WS_EX_TOOLWINDOW : 0, wc.lpszClassName,
-                             snapshot ? L"Screenshoter Client · Демонстрация" : L"Screenshoter Supervisor",
-                             snapshot ? (WS_CAPTION | WS_SYSMENU) : WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, snapshot ? 560 : 880, snapshot ? 118 : 540,
-                             nullptr, nullptr, instance, &app);
+    // The client owns only a Win32 message receiver for hotkeys and the notification area.
+    auto h = CreateWindowExW(
+        0, wc.lpszClassName, snapshot ? L"Screenshoter Client" : L"Screenshoter Supervisor",
+        snapshot ? 0 : WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+        snapshot ? 0 : 880, snapshot ? 0 : 540, snapshot ? HWND_MESSAGE : nullptr, nullptr, instance, &app);
     if (!h || !app.setup()) {
-        MessageBoxW(
-            h,
-            L"Не удалось запустить приложение. Проверьте горячие клавиши, доступ к профилю и порт 49372.",
-            L"Screenshoter", MB_ICONERROR);
+        const wchar_t *detail =
+            L"Не удалось запустить Screenshoter. Проверьте горячие клавиши, доступ к профилю и порт 49372.";
+        if (snapshot)
+            OutputDebugStringW(detail);
+        else
+            MessageBoxW(h, detail, L"Screenshoter", MB_ICONERROR);
         if (h)
             DestroyWindow(h);
         CloseHandle(singleton);
