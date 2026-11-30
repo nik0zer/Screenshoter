@@ -1,4 +1,5 @@
 #include "projection.hpp"
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <gst/sdp/sdp.h>
@@ -6,6 +7,61 @@
 #include <gst/webrtc/webrtc.h>
 
 namespace {
+bool hasElement(const char *name) {
+    auto *factory = gst_element_factory_find(name);
+    if (!factory)
+        return false;
+    gst_object_unref(factory);
+    return true;
+}
+void detachAudio(GstElement *pipeline, GstElement *source) {
+    gst_element_set_state(source, GST_STATE_NULL);
+    auto *out = gst_element_get_static_pad(source, "src");
+    auto *in = out ? gst_pad_get_peer(out) : nullptr;
+    if (in) {
+        auto *mixer = gst_pad_get_parent_element(in);
+        gst_pad_unlink(out, in);
+        if (mixer) {
+            gst_element_release_request_pad(mixer, in);
+            gst_object_unref(mixer);
+        }
+        gst_object_unref(in);
+    }
+    if (out)
+        gst_object_unref(out);
+    gst_bin_remove(GST_BIN(pipeline), source);
+}
+void adjustBitrate(GstPromise *promise, gpointer userData) {
+    auto *encoder = GST_ELEMENT(userData);
+    if (gst_promise_wait(promise) == GST_PROMISE_RESULT_REPLIED) {
+        const auto *report = gst_promise_get_reply(promise);
+        for (int i = 0; report && i < gst_structure_n_fields(report); ++i) {
+            auto *field = gst_structure_get_value(report, gst_structure_nth_field_name(report, i));
+            if (!GST_VALUE_HOLDS_STRUCTURE(field))
+                continue;
+            auto *stats = gst_value_get_structure(field);
+            gint type;
+            if (!gst_structure_get_enum(stats, "type", GST_TYPE_WEBRTC_STATS_TYPE, &type) ||
+                type != GST_WEBRTC_STATS_REMOTE_INBOUND_RTP ||
+                g_strcmp0(gst_structure_get_string(stats, "kind"), "video") != 0)
+                continue;
+            double loss = 0, rtt = 0;
+            if (!gst_structure_get_double(stats, "fraction-lost", &loss))
+                continue;
+            gst_structure_get_double(stats, "round-trip-time", &rtt);
+            gint rate;
+            g_object_get(encoder, "target-bitrate", &rate, nullptr);
+            if (loss > 0.03 || rtt > 0.20)
+                rate = std::max(600000, rate * 3 / 4);
+            else if (loss < 0.01 && rtt < 0.10)
+                rate = std::min(6000000, rate + 200000);
+            g_object_set(encoder, "target-bitrate", rate, nullptr);
+            break;
+        }
+    }
+    gst_promise_unref(promise);
+}
+
 void post(GstElement *element, const char *kind, const std::string &data = {}) {
     auto *fields = gst_structure_new("projection-event", "kind", G_TYPE_STRING, kind, "data", G_TYPE_STRING,
                                      data.c_str(), nullptr);
@@ -97,7 +153,8 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
                  "drop-only=true ! ";
         graph += synthetic ? "video/x-raw,format=I420,framerate=30/1 ! "
                            : "video/x-raw,format=I420,width=1920,height=1080,framerate=30/1 ! ";
-        graph += "vp8enc deadline=1 cpu-used=8 threads=4 target-bitrate=4000000 keyframe-max-dist=60 ! "
+        graph += "vp8enc name=encoder deadline=1 cpu-used=8 threads=4 target-bitrate=4000000 "
+                 "keyframe-max-dist=60 ! "
                  "rtpvp8pay pt=96 picture-id-mode=15-bit ! "
                  "application/x-rtp,media=video,encoding-name=VP8,payload=96 ! peer. "
                  "audiomixer name=mix ignore-inactive-pads=true ! audioconvert ! audioresample ! "
@@ -111,7 +168,8 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
                            : "d3d11videosink name=videoout sync=false async=false ";
         graph += "queue name=audioqueue ! rtpopusdepay ! opusdec ! audioconvert ! audioresample ! ";
         graph += synthetic ? "fakesink name=audioout sync=false async=false"
-                           : "wasapi2sink name=audioout sync=true async=false";
+                           : std::string(hasElement("wasapi2sink") ? "wasapi2sink" : "wasapisink") +
+                                 " name=audioout sync=true async=false";
     }
     GError *e = nullptr;
     pipeline = gst_parse_launch(graph.c_str(), &e);
@@ -124,6 +182,8 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
     }
     peer = gst_bin_get_by_name(GST_BIN(pipeline), "peer");
     bus = gst_element_get_bus(pipeline);
+    if (sender)
+        encoder = gst_bin_get_by_name(GST_BIN(pipeline), "encoder");
     g_signal_connect(peer, "on-ice-candidate", G_CALLBACK(candidate), nullptr);
     g_signal_connect(peer, "notify::connection-state", G_CALLBACK(connectionState), nullptr);
     if (sender)
@@ -148,7 +208,9 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
     return true;
 }
 void Projection::addAudioInput(bool loopback) {
-    std::string desc = loopback ? "wasapi2src loopback=true" : "wasapi2src";
+    std::string desc = hasElement("wasapi2src") ? "wasapi2src" : "wasapisrc";
+    if (loopback)
+        desc += " loopback=true";
     desc += " ! queue leaky=downstream max-size-time=100000000 ! audioconvert ! audioresample ! "
             "audio/x-raw,rate=48000,channels=2 ! volume volume=0.65";
     GError *e = nullptr;
@@ -168,8 +230,7 @@ void Projection::addAudioInput(bool loopback) {
     bool ok = gst_element_link(input, mix) && gst_element_sync_state_with_parent(input);
     gst_object_unref(mix);
     if (!ok) {
-        gst_element_set_state(input, GST_STATE_NULL);
-        gst_bin_remove(GST_BIN(pipeline), input);
+        detachAudio(pipeline, input);
         post(peer, "warning", std::string(name) + " unavailable");
     }
 }
@@ -249,6 +310,12 @@ bool Projection::receive(const std::string &type, const std::string &data, std::
     return true;
 }
 void Projection::poll(const Notify &notify) {
+    if (encoder && hasRemote && g_get_monotonic_time() >= nextStats) {
+        nextStats = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+        auto *promise =
+            gst_promise_new_with_change_func(adjustBitrate, gst_object_ref(encoder), gst_object_unref);
+        g_signal_emit_by_name(peer, "get-stats", nullptr, promise);
+    }
     while (bus) {
         GstMessage *msg = gst_bus_pop(bus);
         if (!msg)
@@ -275,8 +342,7 @@ void Projection::poll(const Notify &notify) {
                     continue;
                 if (GST_MESSAGE_SRC(msg) == GST_OBJECT(input) ||
                     gst_object_has_as_ancestor(GST_MESSAGE_SRC(msg), GST_OBJECT(input))) {
-                    gst_element_set_state(input, GST_STATE_NULL);
-                    gst_bin_remove(GST_BIN(pipeline), input);
+                    detachAudio(pipeline, input);
                     kind = "warning";
                     data = std::string(name) + " unavailable";
                 }
@@ -291,6 +357,10 @@ void Projection::poll(const Notify &notify) {
 void Projection::close() {
     if (pipeline)
         gst_element_set_state(pipeline, GST_STATE_NULL);
+    if (encoder)
+        gst_object_unref(encoder);
+    encoder = nullptr;
+    nextStats = 0;
     if (bus)
         gst_object_unref(bus);
     if (peer)

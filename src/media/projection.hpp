@@ -20,6 +20,8 @@ class Projection {
 
   private:
     GstElement *pipeline = nullptr, *peer = nullptr;
+    GstElement *encoder = nullptr;
+    gint64 nextStats = 0;
     GstBus *bus = nullptr;
     bool hasRemote = false;
     std::vector<std::pair<unsigned, std::string>> pendingIce;

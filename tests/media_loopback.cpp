@@ -3,13 +3,15 @@
 #include <iostream>
 #include <thread>
 
-int main() {
+int main(int argc, char **argv) {
+    const bool generated = !(argc == 2 && std::string(argv[1]) == "--devices");
     gst_init(nullptr, nullptr);
-    // Both peers use generated video/audio and in-memory sinks on this host.
+    // By default both tracks are synthetic. --devices opts into local capture.
+    const unsigned frames = generated ? 120 : 10;
     for (int attempt = 0; attempt < 2; ++attempt) {
         Projection client, supervisor;
         std::string error;
-        if (!supervisor.open(false, true, 0, error) || !client.open(true, true, 0, error)) {
+        if (!supervisor.open(false, true, 0, error) || !client.open(true, generated, 0, error)) {
             std::cerr << error << '\n';
             return 1;
         }
@@ -25,13 +27,13 @@ int main() {
             }
             client.poll([&](auto &type, auto &data) { relay(supervisor, type, data); });
             supervisor.poll([&](auto &type, auto &data) { relay(client, type, data); });
-            if (supervisor.videoFrames() >= 10 && supervisor.audioBuffers() >= 10)
+            if (supervisor.videoFrames() >= frames && supervisor.audioBuffers() >= 10)
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         std::cout << supervisor.videoFrames() << " video frames, " << supervisor.audioBuffers()
                   << " audio buffers\n";
-        if (!error.empty() || supervisor.videoFrames() < 10 || supervisor.audioBuffers() < 10) {
+        if (!error.empty() || supervisor.videoFrames() < frames || supervisor.audioBuffers() < 10) {
             std::cerr << error << '\n';
             return 1;
         }
