@@ -1,41 +1,41 @@
-# Instructions
-## Hotkeys
-- Start program: `ctrl+shift+]`
-- Take screenshot: `ctrl+shift+'`
-- Toggle auto mode (screenshot every 15 seconds): `ctrl+shift+z`
-- Close program: `ctrl+shift+,`
+# Screenshoter Projection
 
-`ctrl+shift+z` toggles automatic mode: while enabled, a screenshot is taken
-immediately and then once every 15 seconds until you press the combination again.
+Два приложения для Windows 10/11 в одной локальной сети. **Client** сохраняет ручные PNG и передаёт основной монитор, микрофон и системный звук. **Supervisor** подключается по IPv4 и воспроизводит демонстрацию в окне.
 
-Each screenshot filename ends (before the `.png` extension) with the screen
-quadrant where the mouse cursor was at capture time: `LEFT_UP`, `LEFT_DOWN`,
-`RIGHT_UP`, or `RIGHT_DOWN`.
+## Первый запуск
 
-Screenshots you can find in `C:\SS` wich is shared in local net via `install.ps1`.
+1. Выберите роль на каждом компьютере в установщике. В переносимой сборке распакуйте весь архив и запустите соответствующий EXE из `bin`. Перед запуском клиента завершите предыдущую версию, если она занимает горячие клавиши.
+2. На клиенте откройте меню Screenshoter Client в трее и выберите **Сопряжение нового супервайзера**. В течение 90 секунд введите локальный IP клиента в Supervisor и нажмите **Подключиться**.
+3. Сверьте шестизначный код в обоих окнах и подтвердите сопряжение. Это разрешает данному супервайзеру включать показ экрана, микрофона и системного звука, пока клиент запущен. При последующих подключениях приложения проверяют сохранённые открытые ключи. Доверие можно отозвать в меню клиента, сохранённый клиент — забыть на экране подключения супервайзера.
+4. Нажмите **Projection** или используйте горячую клавишу клиента. На клиенте появится видимый индикатор с кнопкой остановки. У супервайзера можно перетаскивать **Stop** левой кнопкой мыши. Для остановки дважды щёлкните по Stop. После остановки соединение остаётся открытым.
 
-## Start via hotkeys
-- Do not delete `steam.lnk` from Desktop, it allows start up via hotkeys.  
-- If doesn't work -> right click on `steam.lnk` -> shange shortcut key to another.
+| Горячая клавиша клиента | Действие |
+| --- | --- |
+| `Ctrl+Shift+]` | Запуск через установленный ярлык |
+| `Ctrl+Shift+'` | Один PNG в `C:\SS`, с датой, временем и квадрантом курсора |
+| `Ctrl+Shift+Z` | Включить или остановить Projection |
+| `Ctrl+Shift+,` | Выйти и завершить соединение |
 
+Установщик настраивает доступ приложений в частной LAN. Управление использует TLS 1.3 и TCP 49372, WebRTC выбирает локальные UDP-порты. Для публикации ручных снимков есть отдельный параметр установки. Существующие разрешения SMB сохраняются. При использовании переносимой сборки разрешите приложениям доступ в частной сети Windows. Ключи каждой роли хранятся в профиле пользователя под `%LOCALAPPDATA%\Screenshoter`.
 
+## Сборка из WSL
 
-## Install
+Нужны CMake, Ninja, Go 1.22 или новее, pkg-config, MinGW-w64 с POSIX threads и **Windows MinGW SDK GStreamer** соответствующей архитектуры. Код интерфейса и медиа написан на C++17. Go-библиотека управления встраивается в обе программы при линковке.
 
-1. Just download installer. Follow steps, do not change anything.  
-2. Check is certificate installed:  
-    Run powershell as Admin.
-    ```ps1
-    Get-ChildItem -Path Cert:\LocalMachine\Root | Where-Object { $_.Thumbprint -eq '50BAE4A94C9A5D4E26308BD77ED2C39EF717A5AC' }
-    ```
-    If there is NO output, install it manually (described below).
+```bash
+export GST_SDK=/path/to/windows-gstreamer-mingw-x86_64
+export PKG_CONFIG_LIBDIR="$GST_SDK/lib/pkgconfig"
+cmake -S . -B build-x64 -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x64.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-x64
+python3 scripts/stage_runtime.py build-x64 "$GST_SDK" build-portable-x64 --objdump x86_64-w64-mingw32-objdump
+```
 
-## How to install certificate manually
-To awoid warning from defender install my digital certificate.
-- Download `trust_alex.cer` from release
-- Double click `trust_alex.cer` -> open
-- Install certificate
-- Local machine -> next
-- Place all certificates in the following store -> browse
-- Trusted Root Certification Authorities -> ok
-- Next -> Finish
+Для x86 используйте соответствующий SDK, `cmake/mingw-x86.cmake`, каталог `build-portable-x86` и `i686-w64-mingw32-objdump`. Когда собраны оба каталога, Inno Setup компилирует `WinSetup.iss` в единый установщик. В GitHub Actions это делает workflow Windows release.
+
+## Локальные проверки
+
+- В `src/control` запустите `go test -race ./...` для проверки первичного сопряжения, переподключения и отказа при чужом ключе.
+- На Windows запустите `media_loopback.exe` из каталога сборки с `bin` соответствующего SDK в PATH. Тест передаёт сгенерированные изображение и тон между двумя WebRTC-пирами одного компьютера. С аргументом `--devices` отправитель открывает реальные устройства, приёмник отбрасывает декодированные данные в памяти.
+- `python tests/windows_session.py ПУТЬ-К-ПЕРЕНОСИМОЙ-СБОРКЕ/bin` проверяет обычные окна, сверку кода, стоп-кнопку и горячие клавиши с временными ключами. Клиент в режиме `--test-source` слушает только loopback и передаёт тестовый сигнал.
+
+План и сценарии испытаний на двух физических ПК находятся в `docs/plans/dynamic-audio-video-projection.md`.

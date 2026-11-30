@@ -1,103 +1,81 @@
-name: Create Release
-
+name: Windows release
 on:
   push:
-    tags:
-      - 'v*' # Trigger on tags like v1.0, v2.3.4
+    tags: ['v*']
+  workflow_dispatch:
 
 jobs:
-  build-and-release-windows:
-    permissions:
-      contents: write # Needed to create releases and upload assets
-    runs-on: windows-latest
-
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            triplet: x86_64
+            runtime_hash: f06f729f965deaff5d499a7feb596a001c25badbc8e9d5a791d0f23a530d66ab
+            sdk_hash: e88e22054411fa5424e9e58266a2ec17d0cae098eafe785b79338c131315234c
+          - arch: x86
+            triplet: i686
+            runtime_hash: 0856ee4abe26a6fe7f3965353f9971d5d9421359cd5380c540c11d43667c7226
+            sdk_hash: 5542102db64580c4bc1c97518e564dc1f2e29ff61ce232e67bdc335de4694d76
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-
-    - name: Setup MSYS2 and MinGW
-      uses: msys2/setup-msys2@v2
-      with:
-        update: true
-        install: >-
-          base-devel
-          mingw-w64-x86_64-gcc
-          mingw-w64-i686-gcc
-          mingw-w64-i686-cmake
-          mingw-w64-x86_64-cmake
-          mingw-w64-i686-ninja
-          mingw-w64-x86_64-ninja
-
-    # --- Сборка x64 ---
-    - name: Configure and Build x64
-      shell: msys2 {0}
-      env:
-        MSYSTEM: MINGW64
-      run: |
-        mkdir build_x64
-        cd build_x64
-        cmake .. -G "Ninja" -DCMAKE_BUILD_TYPE=Release
-        cmake --build . --config Release
-        if [ ! -f UpdateServiceScreen.exe ]; then
-          echo "x64 build failed: UpdateServiceScreen.exe not found"
-          exit 1
-        fi
-
-    # --- Сборка x86 ---
-    - name: Configure and Build x86
-      shell: msys2 {0}
-      env:
-        MSYSTEM: MINGW32
-      run: |
-        mkdir build_x86
-        cd build_x86
-        cmake .. -G "Ninja" -DCMAKE_BUILD_TYPE=Release
-        cmake --build . --config Release
-        # Проверка наличия файла
-        if [ ! -f UpdateServiceScreen.exe ]; then
-          echo "x86 build failed: UpdateServiceScreen.exe not found"
-          exit 1
-        fi
-    
-    - name: Install Chocolatey
-      shell: powershell
-      run: |
-        Set-ExecutionPolicy Bypass -Scope Process -Force
-        iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-      
-    - name: Install Inno Setup
-      shell: cmd
-      run: choco install innosetup -y --no-progress
-
-    - name: Extract version from tag
-      id: get_version
-      run: |
-        $tagName = "${{ github.ref_name }}"
-        if ($tagName.StartsWith('v')) {
-          $version = $tagName.Substring(1)
-        } else {
-          $version = $tagName
-        }
-        echo "Извлеченная версия: $version"
-        echo "VERSION_TAG=$version" >> $env:GITHUB_ENV
-        echo "INSTALLER_NAME=screenshoter-windows-setup-$version.exe" >> $env:GITHUB_ENV
-      shell: pwsh
-
-    - name: Compile Inno Setup Installer
-      shell: powershell
-      run: |
-        echo "Building version: ${{ env.VERSION_TAG }}"
-        $issFile = "WinSetup.iss"
-        Write-Host "Compiling Inno Setup script: $issFile"
-        & iscc.exe "/DMyAppVersion=${{ env.VERSION_TAG }}" $issFile
-        # Проверяем код завершения iscc.exe
-        if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed with exit code $LASTEXITCODE" }
-        Write-Host "Inno Setup compilation successful."
-
-    - name: Create Release
-      uses: softprops/action-gh-release@v2
-      if: startsWith(github.ref, 'refs/tags/')
-      with:
-        files: |
-          ./build/${{ env.INSTALLER_NAME }}
-          ./sources/trust_alex.cer
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64 msitools ninja-build pkg-config
+      - name: Test pairing and control
+        working-directory: src/control
+        run: go test -race ./...
+      - name: Extract verified Windows SDK
+        env:
+          RUNTIME_HASH: ${{ matrix.runtime_hash }}
+          SDK_HASH: ${{ matrix.sdk_hash }}
+          GST_CPU: ${{ matrix.arch == 'x64' && 'x86_64' || 'x86' }}
+        run: |
+          base=https://gstreamer.freedesktop.org/data/pkg/windows/1.26.9/mingw
+          for component in runtime sdk; do
+            prefix=gstreamer-1.0
+            hash=$RUNTIME_HASH
+            if [ "$component" = sdk ]; then prefix="$prefix-devel"; hash=$SDK_HASH; fi
+            file="$prefix-mingw-$GST_CPU-1.26.9.msi"
+            curl --fail --location --retry 3 "$base/$file" -o "$RUNNER_TEMP/$file"
+            echo "$hash  $RUNNER_TEMP/$file" | sha256sum -c -
+            msiextract -C "$RUNNER_TEMP" "$RUNNER_TEMP/$file" > /dev/null
+          done
+          sdk=$(dirname "$(dirname "$(dirname "$(find "$RUNNER_TEMP/Program Files" -name gstreamer-1.0.pc -print -quit)")")")
+          ln -s "$sdk" "$RUNNER_TEMP/gst"
+          echo "PKG_CONFIG_LIBDIR=$RUNNER_TEMP/gst/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Cross-compile and stage runtime
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-${{ matrix.arch }}.cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          python3 scripts/stage_runtime.py build "$RUNNER_TEMP/gst" build-portable-${{ matrix.arch }} --objdump ${{ matrix.triplet }}-w64-mingw32-objdump
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-portable-${{ matrix.arch }}
+          path: build-portable-${{ matrix.arch }}
+  installer:
+    runs-on: windows-latest
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'preview' }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" WinSetup.iss
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: build/screenshoter-windows-setup-*.exe
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: build/screenshoter-windows-setup-*.exe

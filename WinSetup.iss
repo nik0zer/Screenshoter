@@ -1,92 +1,85 @@
-; Inno Setup Script for UpdateServiceScreen
-
-[Setup]
-
-#ifndef MyAppVersion
-  #define MyAppVersion "local"
+﻿#ifndef MyAppVersion
+#define MyAppVersion "local"
 #endif
-
-AppId={{cdcb233d-b88f-48fe-8af4-d32c0ef7d6c0}}
-AppName=UpdateServiceScreen
+[Setup]
+AppId=ScreenshoterProjection
+AppName=Screenshoter Projection
 AppVersion={#MyAppVersion}
-AppPublisher=Zhelyapov Aleksey Apps
-DefaultDirName={autopf}\UpdateServiceScreen
-DefaultGroupName=UpdateServiceScreen
-DisableProgramGroupPage=yes
+AppPublisher=Screenshoter
+DefaultDirName={autopf}\Screenshoter Projection
+DefaultGroupName=Screenshoter Projection
 PrivilegesRequired=admin
+MinVersion=10.0
 OutputDir=build
 OutputBaseFilename=screenshoter-windows-setup-{#MyAppVersion}
-Compression=lzma
+Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[CustomMessages]
+en.ClientRole=Client — share screen, microphone and playback
+ru.ClientRole=Клиент — передача экрана, микрофона и системного звука
+en.SupervisorRole=Supervisor — view a paired client
+ru.SupervisorRole=Супервайзер — просмотр демонстрации
+en.SharingConsent=While Screenshoter Client is running, your paired supervisor can start sharing your screen, microphone and system audio. Pairing requires a matching code on both PCs. The client shows an indicator with a Stop button throughout sharing.
+ru.SharingConsent=Пока Screenshoter Client запущен, сопряжённый супервайзер может включить передачу экрана, микрофона и системного звука. При первом сопряжении сверьте код на обоих ПК. Во время показа на клиенте виден индикатор с кнопкой остановки.
+
+[Types]
+Name: "client"; Description: "Client"
+Name: "supervisor"; Description: "Supervisor"
+Name: "both"; Description: "Client + Supervisor"
+
+[Components]
+Name: "client"; Description: "{cm:ClientRole}"; Types: client both; Flags: fixed
+Name: "supervisor"; Description: "{cm:SupervisorRole}"; Types: supervisor both; Flags: fixed
+
+[Tasks]
+Name: "share"; Description: "Share manual screenshots (C:\SS) on the private LAN"; Components: client
 
 [Dirs]
-Name: "C:\SS"; Attribs: hidden
+Name: "C:\SS"; Components: client; Permissions: users-modify; Flags: uninsneveruninstall
 
 [Files]
-; 32-битная версия EXE: Копируется ТОЛЬКО если ОС НЕ 64-битная (т.е. 32-битная)
-Source: "build_x86\UpdateServiceScreen.exe"; DestDir: "{app}"; DestName: "UpdateServiceScreen.exe"; Check: not IsWin64; Flags: ignoreversion
+Source: "build-portable-x64\*"; Excludes: "\bin\ScreenshoterClient.exe,\bin\ScreenshoterSupervisor.exe"; DestDir: "{app}"; Check: IsWin64; Flags: recursesubdirs ignoreversion
+Source: "build-portable-x86\*"; Excludes: "\bin\ScreenshoterClient.exe,\bin\ScreenshoterSupervisor.exe"; DestDir: "{app}"; Check: not IsWin64; Flags: recursesubdirs ignoreversion
+Source: "build-portable-x64\bin\ScreenshoterClient.exe"; DestDir: "{app}\bin"; Components: client; Check: IsWin64; Flags: ignoreversion
+Source: "build-portable-x86\bin\ScreenshoterClient.exe"; DestDir: "{app}\bin"; Components: client; Check: not IsWin64; Flags: ignoreversion
+Source: "build-portable-x64\bin\ScreenshoterSupervisor.exe"; DestDir: "{app}\bin"; Components: supervisor; Check: IsWin64; Flags: ignoreversion
+Source: "build-portable-x86\bin\ScreenshoterSupervisor.exe"; DestDir: "{app}\bin"; Components: supervisor; Check: not IsWin64; Flags: ignoreversion
+Source: "scripts\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "scripts\uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
-; 64-битная версия EXE: Копируется ТОЛЬКО если ОС 64-битная
-Source: "build_x64\UpdateServiceScreen.exe"; DestDir: "{app}"; DestName: "UpdateServiceScreen.exe"; Check: IsWin64; Flags: ignoreversion
-
-; Copy shortcut to the Administrator's desktop
-Source: "sources\steam.lnk"; DestDir: "{commondesktop}"; Flags: ignoreversion
-
-; Copy certificate to temporary folder for installation via [Code], delete afterwards
-Source: "sources\trust_alex.cer"; DestDir: "{tmp}"
-
-[Run]
-; Execute commands AFTER files are copied
-
-; 1. Установка сертификата безопасности из временной папки
-Filename: "certutil.exe"; \
-    Parameters: "-f -addstore Root ""{tmp}\trust_alex.cer"""; \
-    Flags: runhidden waituntilterminated; \
-    StatusMsg: "Установка сертификата безопасности..."
-
-; 2. Изменение профилей сети Public на Private
-Filename: "powershell.exe"; \
-    Parameters: -NoProfile -ExecutionPolicy Bypass -Command 'Get-NetConnectionProfile | Where-Object {{$_.NetworkCategory -eq ''Public''}} | Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue'; \
-    Flags: runhidden waituntilterminated; \
-    StatusMsg: "Настройка сетевых профилей..."
-
-; 3а. Создание сетевой папки C:\SS (если не существует)
-Filename: "powershell.exe"; \
-    Parameters: -NoProfile -ExecutionPolicy Bypass -Command 'try {{ if (!(Get-SmbShare -Name ''SS'' -ErrorAction SilentlyContinue)) {{ New-SmbShare -Name ''SS'' -Path ''C:\SS'' -Description ''Shared folder for SS'' -ErrorAction Stop }} }} catch {{ throw $_ }}'; \
-    Flags: runhidden waituntilterminated; \
-    StatusMsg: "Создание сетевой папки (шаг 1)..."
-
-; 3б. Назначение прав Everyone:Change на папку SS
-;     Группа резолвится по well-known SID (S-1-1-0), чтобы имя учётной записи
-;     было корректным на любой локали ОС ("Все" на русской, "Everyone" на
-;     английской) — литерал "Everyone" падает с ошибкой 1332 на не-английских системах.
-Filename: "powershell.exe"; \
-    Parameters: -NoProfile -ExecutionPolicy Bypass -Command 'try {{ if (Get-SmbShare -Name ''SS'' -ErrorAction SilentlyContinue) {{ Grant-SmbShareAccess -Name ''SS'' -AccountName ([System.Security.Principal.SecurityIdentifier]''S-1-1-0'').Translate([System.Security.Principal.NTAccount]).Value -AccessRight Change -Force -ErrorAction Stop }} }} catch {{ throw $_ }}'; \
-    Flags: runhidden waituntilterminated; \
-    StatusMsg: "Создание сетевой папки (шаг 2 - права)..."
-
-[UninstallDelete]
-; Items to delete during uninstallation
-Type: filesandordirs; Name: "{app}"
-Type: filesandordirs; Name: "C:\SS"
-Type: files;          Name: "{commondesktop}\steam.lnk"
+[Icons]
+Name: "{commondesktop}\Screenshoter Client"; Filename: "{app}\bin\ScreenshoterClient.exe"; HotKey: "ctrl+shift+]"; Components: client
+Name: "{group}\Screenshoter Client"; Filename: "{app}\bin\ScreenshoterClient.exe"; Components: client
+Name: "{commondesktop}\Screenshoter Supervisor"; Filename: "{app}\bin\ScreenshoterSupervisor.exe"; Components: supervisor
+Name: "{group}\Screenshoter Supervisor"; Filename: "{app}\bin\ScreenshoterSupervisor.exe"; Components: supervisor
 
 [UninstallRun]
-; 1. Удаление сетевой папки 'SS'
-;    Ошибки игнорируются, используется Write-Warning, throw НЕ используется.
-Filename: "powershell.exe"; \
-    Parameters: -NoProfile -ExecutionPolicy Bypass -Command 'try {{ if (Get-SmbShare -Name ''SS'' -ErrorAction SilentlyContinue) {{ Remove-SmbShare -Name ''SS'' -Force -ErrorAction SilentlyContinue }} }} catch {{ Write-Warning ''Could not remove share `''SS`'' (might be OK): $($_.Exception.Message)'' }}'; \
-    Flags: runhidden waituntilterminated; \
-    RunOnceId: "RemoveSSShare"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\uninstall.ps1"""; Flags: waituntilterminated runhidden; RunOnceId: "ProjectionNetwork"
 
-; 2. Удаление сертификата
-;Filename: "certutil.exe"; \
-;    Parameters: "-delstore Root ""50BAE4A94C9A5D4E26308BD77ED2C39EF717A5AC"""; \
-;    Flags: runhidden waituntilterminated; \
-;    RunOnceId: "RemoveMyCert"
+[Code]
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := MemoDirInfo + NewLine + MemoComponentsInfo + NewLine + MemoTasksInfo;
+  if WizardIsComponentSelected('client') then
+    Result := Result + NewLine + NewLine + ExpandConstant('{cm:SharingConsent}');
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+var Args: String; ResultCode: Integer;
+begin
+  if Step = ssPostInstall then begin
+    Args := '-NoProfile -ExecutionPolicy RemoteSigned -File "' + ExpandConstant('{app}\install.ps1') + '"';
+    if WizardIsComponentSelected('client') then Args := Args + ' -Client';
+    if WizardIsComponentSelected('supervisor') then Args := Args + ' -Supervisor';
+    if WizardIsTaskSelected('share') then Args := Args + ' -ShareScreenshots';
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+      RaiseException('Could not configure the private LAN rules or screenshot share.');
+  end;
+end;
