@@ -49,8 +49,12 @@ jobs:
           ln -s "$sdk" "$RUNNER_TEMP/gst"
           echo "PKG_CONFIG_LIBDIR=$RUNNER_TEMP/gst/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: Cross-compile and stage runtime
+        env:
+          PACKAGE_PUBLISHER: ${{ vars.SCREENSHOTER_MSIX_PUBLISHER }}
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-${{ matrix.arch }}.cmake -DCMAKE_BUILD_TYPE=Release
+          publisher=()
+          if [ -n "$PACKAGE_PUBLISHER" ] && [ "$GITHUB_REF_TYPE" = tag ]; then publisher=("-DSCREENSHOTER_PACKAGE_PUBLISHER=$PACKAGE_PUBLISHER"); fi
+          cmake -S . -B build "${publisher[@]}" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-${{ matrix.arch }}.cmake -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           python3 scripts/stage_runtime.py build "$RUNNER_TEMP/gst" build-portable-${{ matrix.arch }} --defer-capture --objdump ${{ matrix.triplet }}-w64-mingw32-objdump
       - uses: actions/upload-artifact@v4
@@ -82,9 +86,33 @@ jobs:
           path: build-portable-x86
       - name: Build installer
         shell: pwsh
+        env:
+          PACKAGE_PUBLISHER: ${{ vars.SCREENSHOTER_MSIX_PUBLISHER }}
+          CERTIFICATE: ${{ secrets.SCREENSHOTER_MSIX_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.SCREENSHOTER_MSIX_CERTIFICATE_PASSWORD }}
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'preview' }
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" WinSetup.iss
+          $flags = @()
+          if ($env:GITHUB_REF_TYPE -ne 'tag') {
+            ./scripts/pack_identity.ps1 -Stage "$PWD/build-portable-x64" -OutputDir "$PWD/build"
+            $flags = @('/DWithClientIdentity', '/DPreviewClientIdentity')
+          } elseif ($env:PACKAGE_PUBLISHER -and $env:CERTIFICATE) {
+            ./scripts/pack_identity.ps1 -Stage "$PWD/build-portable-x64" -OutputDir "$PWD/build"
+            $pfx = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString() + '.pfx')
+            try {
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERTIFICATE))
+              $sign = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+                Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+              & $sign.FullName sign /fd SHA256 /f $pfx /p $env:CERTIFICATE_PASSWORD build/ScreenshoterClient.Identity.msix
+              if ($LASTEXITCODE) { throw 'Could not sign client identity' }
+            } finally { if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force } }
+            $flags = @('/DWithClientIdentity')
+          } elseif ($env:PACKAGE_PUBLISHER -or $env:CERTIFICATE) {
+            throw 'Configure both the publisher and its signing certificate.'
+          } else {
+            Write-Warning 'No release signing identity configured. This installer uses Windows capture borders.'
+          }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" @flags "/DMyAppVersion=$version" WinSetup.iss
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         with:

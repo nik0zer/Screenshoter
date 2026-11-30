@@ -47,6 +47,7 @@ def stage(build, sdk, output, objdump, defer_capture):
             dep = libs.get(name.lower())
             if dep is not None:
                 todo.append((dep, Path("bin") / dep.name))
+    shutil.copytree(build / "identity", output / "identity", dirs_exist_ok=True)
     licenses = sdk / "share/licenses"
     if licenses.is_dir():
         shutil.copytree(licenses, output / "share/licenses", dirs_exist_ok=True)
