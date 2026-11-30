@@ -1,6 +1,7 @@
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN // Уменьшает размер заголовков Windows
 #include <windows.h>
+#include <roapi.h>
 #include <objidl.h>         // Для PROPID и др., нужно перед gdiplus.h
 #include <gdiplus.h>       // Для сохранения в PNG
 #include <shellscalingapi.h> // Для SetProcessDpiAwarenessContext (улучшение качества)
@@ -22,7 +23,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
     Gdiplus::GdiplusStartupInput input;
     ULONG_PTR token{};
     if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
+    const HRESULT apartment = RoInitialize(RO_INIT_SINGLETHREADED);
     const int result = RunApplication(instance, show, TakeScreenshotAndSave);
+    if (SUCCEEDED(apartment)) RoUninitialize();
     Gdiplus::GdiplusShutdown(token);
     return result;
 }

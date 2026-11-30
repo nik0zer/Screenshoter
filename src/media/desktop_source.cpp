@@ -1,24 +1,14 @@
 #include "desktop_source.hpp"
 #include "../capture/capture_api.h"
 #include <cstring>
-#include <filesystem>
+#include "capture_module.hpp"
 #include <windows.h>
 
 bool DesktopSource::start(GstElement *element, std::string &error) {
-    wchar_t path[32768];
-    DWORD n = GetModuleFileNameW(nullptr, path, 32768);
-    if (!n || n >= 32768) {
-        error = "Could not locate capture module";
-        return false;
-    }
-    auto dll = std::filesystem::path(path).parent_path() / L"ScreenshoterCapture.dll";
-    HMODULE module = LoadLibraryExW(dll.c_str(), nullptr,
-                                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE module = captureModule();
     auto capture =
         module ? reinterpret_cast<ProjectionCapture>(GetProcAddress(module, "CapturePrimary")) : nullptr;
     if (!capture) {
-        if (module)
-            FreeLibrary(module);
         error = "ScreenshoterCapture.dll unavailable";
         return false;
     }
@@ -26,7 +16,7 @@ bool DesktopSource::start(GstElement *element, std::string &error) {
     active = true;
     width = height = 0;
     try {
-        thread = std::thread([this, module, capture] {
+        thread = std::thread([this, capture] {
             auto running = [](void *p) -> int { return static_cast<DesktopSource *>(p)->active.load(); };
             auto publish = [](void *p, const uint8_t *data, int w, int h, unsigned stride) {
                 static_cast<DesktopSource *>(p)->frame(data, w, h, stride);
@@ -35,10 +25,8 @@ bool DesktopSource::start(GstElement *element, std::string &error) {
             if (active.load())
                 GST_ELEMENT_ERROR(source, RESOURCE, READ,
                                   ("Windows Graphics Capture stopped (0x%08lx)", result), (nullptr));
-            FreeLibrary(module);
         });
     } catch (const std::exception &e) {
-        FreeLibrary(module);
         stop();
         error = e.what();
         return false;

@@ -1,4 +1,6 @@
 #include "application.hpp"
+#include "capture_module.hpp"
+#include "../capture/capture_api.h"
 #include "control.h"
 #include "projection.hpp"
 #include "stop_button.hpp"
@@ -9,7 +11,7 @@
 #include <string>
 
 namespace {
-enum { Connect = 101, Disconnect, Start, Stop, Pair, Forget, Quit, AllowPair, RejectPair };
+enum { Connect = 101, Disconnect, Start, Stop, Pair, Forget, Quit, AllowPair, RejectPair, ChangeBorder };
 constexpr UINT TrayMessage = WM_APP + 1;
 std::wstring wide(const std::string &text) {
     if (text.empty())
@@ -38,6 +40,8 @@ struct Application {
     ULONGLONG pairingUntil = 0, startedAt = 0;
     std::wstring peerIP, pendingPeer;
     int pairingSession = 0;
+    ProjectionBorder borderSettings = nullptr;
+    void *borderRequest = nullptr;
     std::string warning;
     bool client() const { return snapshot != nullptr; }
     HWND widget(const wchar_t *cls, const wchar_t *label, int id, DWORD style, int x, int y, int width,
@@ -287,6 +291,15 @@ struct Application {
         }
         guiReady = true;
     }
+    void reportBorder(BorderResult result) {
+        switch (result) {
+        case BorderEnabled: notice(L"Показ без рамки разрешён для следующих демонстраций"); break;
+        case BorderRequired: notice(L"Для следующих демонстраций включена рамка Windows"); break;
+        case BorderPending: notice(L"Ожидание ответа в системном диалоге Windows"); break;
+        case BorderDenied: notice(L"Windows не дала разрешение. Рамка остаётся включённой"); break;
+        default: notice(L"Не удалось изменить настройку рамки Windows"); break;
+        }
+    }
     void trayMenu() {
         HMENU menu = CreatePopupMenu();
         int displayedSession = pairingSession;
@@ -299,6 +312,14 @@ struct Application {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, tray.szTip);
             AppendMenuW(menu, MF_STRING, Pair, L"Сопряжение нового супервайзера…");
         }
+        auto mode = borderRequest ? BorderPending : borderSettings ? borderSettings(BorderQuery, &borderRequest)
+                                                                  : BorderUnavailable;
+        const bool configurable = mode == BorderRequired || mode == BorderEnabled;
+        const wchar_t *borderLabel = mode == BorderPending ? L"Ожидание разрешения Windows…"
+            : !configurable ? L"Показ без рамки недоступен для этой установки"
+            : mode == BorderEnabled ? L"Вернуть рамку для следующего показа"
+                                    : L"Разрешить показ без рамки…";
+        AppendMenuW(menu, configurable ? MF_STRING : MF_GRAYED, ChangeBorder, borderLabel);
         AppendMenuW(menu, MF_STRING, Forget, L"Отозвать доступ супервайзера");
         if (run)
             AppendMenuW(menu, MF_STRING, Stop, L"Остановить демонстрацию");
@@ -310,7 +331,9 @@ struct Application {
         DestroyMenu(menu);
         if ((action == AllowPair || action == RejectPair) && displayedSession != pairingSession)
             return;
-        if (action)
+        if (action == ChangeBorder && configurable && !borderRequest) {
+            reportBorder(borderSettings(mode == BorderEnabled ? BorderRestore : BorderAsk, &borderRequest));
+        } else if (action)
             command(action);
     }
     void command(int action) {
@@ -369,6 +392,8 @@ struct Application {
     }
     bool setup() {
         if (client()) {
+            if (auto module = captureModule())
+                borderSettings = reinterpret_cast<ProjectionBorder>(GetProcAddress(module, "ConfigureCaptureBorder"));
             tray.cbSize = sizeof(tray);
             tray.hWnd = window;
             tray.uID = 1;
@@ -409,6 +434,11 @@ struct Application {
             command(LOWORD(w));
             return 0;
         case WM_TIMER:
+            if (borderRequest) {
+                auto result = borderSettings(BorderPoll, &borderRequest);
+                if (result != BorderPending)
+                    reportBorder(result);
+            }
             poll();
             return 0;
         case WM_HOTKEY:
@@ -441,6 +471,8 @@ struct Application {
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            if (borderRequest)
+                borderSettings(BorderCancel, &borderRequest);
             if (tray.cbSize)
                 Shell_NotifyIconW(NIM_DELETE, &tray);
             KillTimer(window, 1);

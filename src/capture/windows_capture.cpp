@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "capture_api.h"
+#include "border_access.hpp"
 #include <atomic>
 #include <chrono>
 #include <d3d11.h>
@@ -9,7 +10,6 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <windows.h>
-#include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -61,9 +61,14 @@ extern "C" long __cdecl CapturePrimary(void *user, ProjectionRunning running,
         auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(graphicsDevice, format, 2, size);
         auto session = pool.CreateCaptureSession(item);
         // On earlier WGC versions the system border is mandatory.
-        if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
-                L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsBorderRequired"))
-            session.IsBorderRequired(true);
+        if (auto border = session.try_as<IGraphicsCaptureSession3>(); border && useWindowsBorderlessPermission()) {
+            try {
+                border.IsBorderRequired(false);
+            } catch (const hresult_error &) {
+                // Access may have been revoked. The new session defaults to a required border.
+                session.IsBorderRequired(true);
+            }
+        }
         auto closed = std::make_shared<std::atomic_bool>(false);
         auto revoked =
             item.Closed(auto_revoke, [closed](auto const &, auto const &) { closed->store(true); });
