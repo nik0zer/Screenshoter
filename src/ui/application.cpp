@@ -30,9 +30,10 @@ struct Application {
     HINSTANCE instance{};
     HWND window{}, status{}, address{}, connect{}, disconnect{}, start{}, video{}, stop{}, localStop{},
         forget{};
-    void (*snapshot)() = nullptr;
+    bool (*snapshot)(bool) = nullptr;
     Projection media;
     NOTIFYICONDATAW tray{};
+    bool stopping = false;
     bool connecting = false, linked = false, busy = false, synthetic = false, guiReady = false;
     int session = 0, run = 0, sequence = 0;
     ULONGLONG pairingUntil = 0, startedAt = 0;
@@ -89,14 +90,31 @@ struct Application {
         run = 0;
         busy = false;
         startedAt = 0;
+        stopping = false;
         warning.clear();
+        if (!client())
+            SetWindowTextW(window, L"Screenshoter Supervisor");
         media.close();
         idle();
     }
     void stopProjection() {
-        if (run)
-            send("stop " + std::to_string(run));
-        resetMedia();
+        if (!run || stopping)
+            return;
+        const auto command = "stop " + std::to_string(run);
+        if (client()) {
+            resetMedia();
+            send(command);
+        } else if (send(command)) {
+            stopping = true;
+            busy = true;
+            startedAt = GetTickCount64();
+            media.close();
+            idle();
+            label(L"Остановка демонстрации…");
+        } else {
+            ControlClose(session);
+            resetMedia();
+        }
     }
     void fail(const std::string &reason) {
         if (run)
@@ -116,7 +134,7 @@ struct Application {
             startedAt = GetTickCount64();
             EnableWindow(start, FALSE);
             label(L"Запуск демонстрации…");
-            if (!send("start"))
+            if (!send("start " + std::to_string(sequence)))
                 ControlClose(session);
             return;
         }
@@ -148,7 +166,7 @@ struct Application {
     void message(std::string text) {
         std::string type = word(text);
         if (type == "start") {
-            if (client())
+            if (client() && text == std::to_string(sequence))
                 startProjection();
             return;
         }
@@ -157,8 +175,8 @@ struct Application {
         auto parsed = std::from_chars(number.data(), number.data() + number.size(), id);
         if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || id < 1)
             return;
-        if (type == "state" && !client() && text == "starting" && !run) {
-            run = id;
+        if (type == "state" && !client() && text == "starting" && !run && id > sequence) {
+            sequence = run = id;
             busy = true;
             startedAt = GetTickCount64();
             label(L"Запуск демонстрации…");
@@ -170,8 +188,10 @@ struct Application {
         }
         if (id != run)
             return;
-        if (type == "stop") {
+        if (type == "stop" || (type == "state" && text == "stopped" && !client())) {
             resetMedia();
+            if (client())
+                send("state " + std::to_string(id) + " stopped");
             return;
         }
         if (type == "error") {
@@ -188,6 +208,8 @@ struct Application {
             SetWindowTextW(window, (L"Screenshoter Supervisor — " + wide(warning)).c_str());
             return;
         }
+        if (stopping)
+            return;
         if (type == "ice" || (type == "answer" && client()) || (type == "offer" && !client())) {
             std::string error;
             if (!media.receive(type, text, error))
@@ -200,7 +222,8 @@ struct Application {
             return;
         }
         pairingUntil = 0;
-        std::wstring prompt = L"Сверьте IP и код на обоих ПК:\n\n" + wide(info) + L"\n\n";
+        std::wstring prompt =
+            L"Сверьте шестизначный код на обоих ПК. Адрес второй стороны и код:\n\n" + wide(info) + L"\n\n";
         prompt += client() ? L"Разрешить этому супервайзеру включать показ экрана, микрофона и системного "
                              L"звука, пока Screenshoter Client запущен?"
                            : L"Запомнить этот клиент для последующих подключений?";
@@ -228,6 +251,7 @@ struct Application {
             } else if (kind == "connected") {
                 linked = true;
                 connecting = false;
+                sequence = 0;
                 peerIP = wide(data);
                 idle();
             } else if (kind == "closed") {
@@ -262,7 +286,9 @@ struct Application {
             }
         }
         if (startedAt && GetTickCount64() - startedAt > 20000) {
-            fail("Timed out waiting for video");
+            if (stopping || !run)
+                ControlClose(session);
+            fail("Projection timed out");
         }
         guiReady = true;
     }
@@ -369,9 +395,10 @@ struct Application {
             poll();
             return 0;
         case WM_HOTKEY:
-            if (w == 1 && snapshot)
-                snapshot();
-            else if (w == 2) {
+            if (w == 1 && snapshot) {
+                if (!snapshot(synthetic))
+                    notice(L"Не удалось сохранить PNG.");
+            } else if (w == 2) {
                 if (run)
                     stopProjection();
                 else
@@ -420,7 +447,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return app ? app->handle(msg, w, l) : DefWindowProcW(h, msg, w, l);
 }
 } // namespace
-int RunApplication(HINSTANCE instance, int show, void (*snapshot)()) {
+int RunApplication(HINSTANCE instance, int show, bool (*snapshot)(bool)) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
     Application app;
     app.instance = instance;

@@ -1,3 +1,3 @@
 #pragma once
 #include <windows.h>
-int RunApplication(HINSTANCE instance, int show, void (*snapshot)());
+int RunApplication(HINSTANCE instance, int show, bool (*snapshot)(bool));

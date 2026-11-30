@@ -75,6 +75,16 @@ def scenario(path, env):
     try:
         cw = wait(lambda: windows(client.pid, "ScreenshoterClient"), "client startup")[0]
         vw = wait(lambda: windows(viewer.pid, "ScreenshoterSupervisor"), "viewer startup")[0]
+        def snapshot():
+            folder = Path(env["LOCALAPPDATA"]) / "test-png"
+            before = set(folder.glob("*.png"))
+            message(cw, 0x312, 1)
+            created = wait(lambda: set(folder.glob("*.png")) - before, "manual PNG")
+            for image in created:
+                assert re.search(r"_(LEFT|RIGHT)_(UP|DOWN)\.png$", image.name)
+                with image.open("rb") as handle:
+                    assert handle.read(8) == bytes.fromhex("89504e470d0a1a0a")
+        snapshot()
         edit = wait(lambda: windows(viewer.pid, "Edit", vw), "address input")[0]
         host = c.create_unicode_buffer("127.0.0.1")
         message(edit, 12, 0, c.addressof(host))
@@ -95,6 +105,7 @@ def scenario(path, env):
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "first decoded video frame")
         assert ui.IsWindowVisible(cw), "sharing indicator missing"
+        snapshot()
         click(stop)
         time.sleep(ui.GetDoubleClickTime()/1000 + .1)
         click(stop)
@@ -109,6 +120,7 @@ def scenario(path, env):
         assert ui.IsWindowVisible(stop)
         click(stop); click(stop)
         wait(lambda: ui.IsWindowVisible(start) and not ui.IsWindowVisible(cw), "stop and return to connected")
+        snapshot()
         message(cw, 0x312, 2)  # normal Ctrl+Shift+Z command
         wait(lambda: ui.IsWindowVisible(stop), "client hotkey restart")
         message(cw, 0x312, 2)

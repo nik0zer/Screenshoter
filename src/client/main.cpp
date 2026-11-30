@@ -15,8 +15,8 @@
 
 #include "../ui/application.hpp"
 
-const std::wstring SAVE_DIRECTORY = L"C:\\SS";
-void TakeScreenshotAndSave();
+const std::filesystem::path SAVE_DIRECTORY = L"C:\\SS";
+bool TakeScreenshotAndSave(bool testProfile);
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
     Gdiplus::GdiplusStartupInput input;
@@ -112,13 +112,20 @@ bool SaveBitmapToPNG(HBITMAP hBitmap, const std::wstring& filename) {
 }
 
 // Функция захвата и сохранения скриншота
-void TakeScreenshotAndSave() {
+bool TakeScreenshotAndSave(bool testProfile) {
     HDC hScreenDC = NULL, hMemoryDC = NULL;
     HBITMAP hBitmap = NULL, hOldBitmap = NULL;
     int screenWidth = 0, screenHeight = 0;
 
+    bool saved = false;
     try {
-        std::filesystem::create_directories(SAVE_DIRECTORY);
+        auto directory = SAVE_DIRECTORY;
+        if (testProfile) {
+            auto profile = _wgetenv(L"LOCALAPPDATA");
+            if (!profile) return false;
+            directory = std::filesystem::path(profile) / L"test-png";
+        }
+        std::filesystem::create_directories(directory);
         // 1. Получаем РЕАЛЬНЫЕ размеры экрана (благодаря DPI Awareness)
         screenWidth = GetSystemMetrics(SM_CXSCREEN);
         screenHeight = GetSystemMetrics(SM_CYSCREEN);
@@ -150,15 +157,15 @@ void TakeScreenshotAndSave() {
         hOldBitmap = NULL; // Чтобы не пытаться выбрать еще раз в блоке finally
 
         // 7. Генерируем путь к файлу
-        std::wstring filename = SAVE_DIRECTORY + L"\\" + GenerateUniqueFilename();
+        auto filename = (directory / GenerateUniqueFilename()).wstring();
         // 8. Сохраняем Bitmap в PNG файл
         if (!SaveBitmapToPNG(hBitmap, filename)) {
             throw std::runtime_error("Не удалось сохранить Bitmap в PNG файл");
         }
 
-    } catch (const std::runtime_error& ) {
-        // Ошибку игнорируем для скрытности
-        // OutputDebugStringA(e.what()); // Можно раскомментировать для отладки
+        saved = true;
+    } catch (const std::exception&) {
+        saved = false;
     }
 
     // 9. Очистка ресурсов GDI
@@ -166,7 +173,5 @@ void TakeScreenshotAndSave() {
     if (hBitmap) DeleteObject(hBitmap);
     if (hMemoryDC) DeleteDC(hMemoryDC);
     if (hScreenDC) ReleaseDC(NULL, hScreenDC);
-    // Никакой индикации успеха/неудачи
+    return saved;
 }
-
-// g++ main.cpp -o UpdateServiceScreen.exe -lgdiplus -lshcore -luser32 -lgdi32 -mwindows -static -std=c++17
