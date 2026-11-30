@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <objidl.h>         // Для PROPID и др., нужно перед gdiplus.h
 #include <gdiplus.h>       // Для сохранения в PNG
-#include <ShellScalingApi.h> // Для SetProcessDpiAwarenessContext (улучшение качества)
+#include <shellscalingapi.h> // Для SetProcessDpiAwarenessContext (улучшение качества)
 #include <string>
 #include <filesystem>     // Требуется C++17
 #include <chrono>
