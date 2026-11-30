@@ -52,19 +52,34 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-${{ matrix.arch }}.cmake -DCMAKE_BUILD_TYPE=Release
           cmake --build build
-          python3 scripts/stage_runtime.py build "$RUNNER_TEMP/gst" build-portable-${{ matrix.arch }} --objdump ${{ matrix.triplet }}-w64-mingw32-objdump
+          python3 scripts/stage_runtime.py build "$RUNNER_TEMP/gst" build-portable-${{ matrix.arch }} --defer-capture --objdump ${{ matrix.triplet }}-w64-mingw32-objdump
       - uses: actions/upload-artifact@v4
         with:
-          name: build-portable-${{ matrix.arch }}
+          name: cross-build-${{ matrix.arch }}
           path: build-portable-${{ matrix.arch }}
   installer:
-    runs-on: windows-latest
+    runs-on: windows-2022
     needs: build
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
+      - name: Complete Windows portable builds with the capture module
+        shell: pwsh
+        run: |
+          foreach ($arch in 'x64','x86') {
+            Rename-Item "cross-build-$arch" "build-portable-$arch"
+            ./scripts/build_capture.ps1 -Architecture $arch -OutputDir "$PWD/build-portable-$arch/bin"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable-x64
+          path: build-portable-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable-x86
+          path: build-portable-x86
       - name: Build installer
         shell: pwsh
         run: |

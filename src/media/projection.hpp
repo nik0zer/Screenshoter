@@ -1,4 +1,5 @@
 #pragma once
+#include "desktop_source.hpp"
 #include <functional>
 #include <gst/gst.h>
 #include <string>
@@ -19,6 +20,7 @@ class Projection {
     unsigned audioBuffers() const;
 
   private:
+    DesktopSource desktop;
     GstElement *pipeline = nullptr, *peer = nullptr;
     GstElement *encoder = nullptr;
     gint64 nextStats = 0;

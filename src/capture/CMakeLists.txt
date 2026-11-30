@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(ScreenshoterCapture LANGUAGES CXX)
+add_library(ScreenshoterCapture SHARED windows_capture.cpp capture.def)
+target_compile_features(ScreenshoterCapture PRIVATE cxx_std_17)
+target_compile_options(ScreenshoterCapture PRIVATE /utf-8 /EHsc)
+target_link_libraries(ScreenshoterCapture PRIVATE d3d11 dxgi windowsapp)
+set_property(TARGET ScreenshoterCapture PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

@@ -148,7 +148,8 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
     std::string graph = "webrtcbin name=peer bundle-policy=max-bundle latency=50 ";
     if (sender) {
         graph += synthetic ? "videotestsrc is-live=true pattern=ball ! video/x-raw,width=320,height=180 ! "
-                           : "d3d11screencapturesrc show-cursor=true ! d3d11download ! ";
+                           : "appsrc name=desktop is-live=true format=time do-timestamp=true max-buffers=2 "
+                             "leaky-type=downstream ! ";
         graph += "queue leaky=downstream max-size-buffers=2 ! videoconvert ! videoscale ! videorate "
                  "drop-only=true ! ";
         graph += synthetic ? "video/x-raw,format=I420,framerate=30/1 ! "
@@ -202,8 +203,13 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
         return false;
     }
     if (sender && !synthetic) {
-        addAudioInput(true);
-        addAudioInput(false);
+        auto *input = gst_bin_get_by_name(GST_BIN(pipeline), "desktop");
+        bool ok = desktop.start(input, error);
+        gst_object_unref(input);
+        if (!ok) {
+            close();
+            return false;
+        }
     }
     return true;
 }
@@ -323,7 +329,10 @@ void Projection::poll(const Notify &notify) {
         std::string kind, data;
         if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_APPLICATION) {
             const auto *fields = gst_message_get_structure(msg);
-            if (gst_structure_has_name(fields, "projection-event")) {
+            if (gst_structure_has_name(fields, "projection-capture-ready")) {
+                addAudioInput(true);
+                addAudioInput(false);
+            } else if (gst_structure_has_name(fields, "projection-event")) {
                 kind = gst_structure_get_string(fields, "kind");
                 data = gst_structure_get_string(fields, "data");
                 if (kind == "make-offer")
@@ -355,6 +364,7 @@ void Projection::poll(const Notify &notify) {
     }
 }
 void Projection::close() {
+    desktop.stop();
     if (pipeline)
         gst_element_set_state(pipeline, GST_STATE_NULL);
     if (encoder)

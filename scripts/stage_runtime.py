@@ -5,18 +5,23 @@ import re
 import shutil
 import subprocess
 
-PLUGINS = """coreelements nice webrtc dtls srtp rtpmanager rtp vpx opus
+PLUGINS = """app coreelements nice webrtc dtls srtp rtpmanager rtp vpx opus
 audiomixer audiotestsrc videotestsrc videoconvertscale videorate
 d3d11 audioconvert audioresample volume playback typefindfunctions
 audiofx videofilter""".split()
 
 
-def stage(build, sdk, output, objdump):
+def stage(build, sdk, output, objdump, defer_capture):
     # Preserve the SDK's relative bin/lib/libexec layout for plugin discovery.
     libs = {p.name.lower(): p for p in (sdk / "bin").glob("*.dll")}
     if not libs:
         raise ValueError("Expected a Windows GStreamer SDK with bin/*.dll")
     todo = []
+    capture = build / "ScreenshoterCapture.dll"
+    if capture.is_file():
+        todo.append((capture, Path("bin") / capture.name))
+    elif not defer_capture:
+        raise FileNotFoundError(f"Build {capture} with scripts/build_capture.ps1 first")
     for role in ("Client", "Supervisor"):
         name = f"Screenshoter{role}.exe"
         todo.append((build / name, Path("bin") / name))
@@ -53,5 +58,6 @@ if __name__ == "__main__":
     for name in ("build", "sdk", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--objdump", default="objdump")
+    parser.add_argument("--defer-capture", action="store_true", help="stage the WinRT DLL later on a Windows builder")
     args = parser.parse_args()
-    stage(args.build, args.sdk, args.output, args.objdump)
+    stage(args.build, args.sdk, args.output, args.objdump, args.defer_capture)
