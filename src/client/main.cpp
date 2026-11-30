@@ -13,136 +13,18 @@
 #pragma comment (lib,"Gdiplus.lib")
 #pragma comment (lib,"Shcore.lib") // Необходимо для SetProcessDpiAwarenessContext
 
-// --- Константы ---
-const int HOTKEY_SCREENSHOT_ID = 1;
-const int HOTKEY_EXIT_ID = 2;
-const int HOTKEY_AUTO_ID = 3;              // Переключение автоматического режима
-const UINT AUTO_INTERVAL_MS = 15 * 1000;   // Интервал авто-скриншотов: 15 секунд
-const std::wstring SAVE_DIRECTORY = L"C:\\SS"; // Папка для сохранения
+#include "../ui/application.hpp"
 
-// --- Прототипы функций ---
-std::wstring GenerateUniqueFilename();
-bool SaveBitmapToPNG(HBITMAP hBitmap, const std::wstring& filename);
-int GetEncoderClsid(const WCHAR* format, CLSID* pClsid); // Вспомогательная функция для GDI+
+const std::wstring SAVE_DIRECTORY = L"C:\\SS";
 void TakeScreenshotAndSave();
 
-// --- Точка входа ---
-int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow)
-{
-    // --- Установка DPI Awareness (ВАЖНО: делать в самом начале!) ---
-    // Это необходимо, чтобы GetSystemMetrics и BitBlt работали с реальными
-    // физическими пикселями на экранах с высоким разрешением и масштабированием.
-    // Без этого скриншоты на масштабированных дисплеях будут размытыми.
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-    // ----------------------------------------------------------------
-
-    // Инициализация GDI+
-    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
-    ULONG_PTR gdiplusToken;
-    if (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL) != Gdiplus::Ok) {
-        return 1; // Тихий выход при ошибке GDI+
-    }
-
-    // 1. Проверяем и создаем папку для сохранения (без MessageBox)
-    try {
-        if (!std::filesystem::exists(SAVE_DIRECTORY)) {
-            if (!std::filesystem::create_directories(SAVE_DIRECTORY)) {
-                 Gdiplus::GdiplusShutdown(gdiplusToken);
-                 return 1; // Тихий выход при ошибке создания папки
-            }
-        }
-    } catch (const std::filesystem::filesystem_error& ) {
-        // Тихий выход при ошибке файловой системы
-        Gdiplus::GdiplusShutdown(gdiplusToken);
-        return 1;
-    }
-
-    // 2. Регистрация горячих клавиш (без MessageBox)
-    // Ctrl+Shift+' (апостроф/одинарная кавычка). VK_OEM_7
-    if (!RegisterHotKey(NULL, HOTKEY_SCREENSHOT_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_OEM_7)) {
-        Gdiplus::GdiplusShutdown(gdiplusToken);
-        return 1; // Тихий выход при ошибке регистрации
-    }
-    // Ctrl+Shift+, (запятая). VK_OEM_COMMA
-    if (!RegisterHotKey(NULL, HOTKEY_EXIT_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_OEM_COMMA)) {
-        UnregisterHotKey(NULL, HOTKEY_SCREENSHOT_ID); // Отменяем предыдущую
-        Gdiplus::GdiplusShutdown(gdiplusToken);
-        return 1; // Тихий выход при ошибке регистрации
-    }
-    // Ctrl+Shift+Z. Переключение автоматического режима (скриншот раз в 15 секунд).
-    if (!RegisterHotKey(NULL, HOTKEY_AUTO_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'Z')) {
-        UnregisterHotKey(NULL, HOTKEY_SCREENSHOT_ID);
-        UnregisterHotKey(NULL, HOTKEY_EXIT_ID);
-        Gdiplus::GdiplusShutdown(gdiplusToken);
-        return 1; // Тихий выход при ошибке регистрации
-    }
-
-    // 3. Цикл обработки сообщений
-    bool autoModeEnabled = false; // Состояние автоматического режима
-    UINT_PTR autoTimerId = 0;     // Реальный ID таймера, возвращённый SetTimer
-    MSG msg = {0};
-    while (GetMessage(&msg, NULL, 0, 0) > 0)
-    {
-        // Необязательно для WM_HOTKEY, но стандартная практика
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
-
-        if (msg.message == WM_HOTKEY)
-        {
-            if (msg.wParam == HOTKEY_SCREENSHOT_ID)
-            {
-                TakeScreenshotAndSave();
-            }
-            else if (msg.wParam == HOTKEY_AUTO_ID)
-            {
-                // Переключаем автоматический режим (скриншот раз в 15 секунд)
-                if (!autoModeEnabled)
-                {
-                    // Таймер без окна: hWnd = NULL, поэтому переданный ID игнорируется,
-                    // а система возвращает СВОЙ идентификатор — именно он придёт в
-                    // wParam сообщения WM_TIMER, по нему же надо убивать таймер.
-                    autoTimerId = SetTimer(NULL, 0, AUTO_INTERVAL_MS, NULL);
-                    if (autoTimerId != 0)
-                    {
-                        autoModeEnabled = true;
-                        TakeScreenshotAndSave(); // Первый кадр сразу при включении
-                    }
-                }
-                else
-                {
-                    KillTimer(NULL, autoTimerId);
-                    autoTimerId = 0;
-                    autoModeEnabled = false;
-                }
-            }
-            else if (msg.wParam == HOTKEY_EXIT_ID)
-            {
-                if (autoModeEnabled)
-                {
-                    KillTimer(NULL, autoTimerId);
-                    autoTimerId = 0;
-                    autoModeEnabled = false;
-                }
-                PostQuitMessage(0); // Завершаем цикл сообщений
-            }
-        }
-        else if (msg.message == WM_TIMER && autoModeEnabled && msg.wParam == autoTimerId)
-        {
-            // Срабатывание таймера автоматического режима
-            TakeScreenshotAndSave();
-        }
-    }
-
-    // 4. Отмена регистрации горячих клавиш и таймера перед выходом
-    if (autoModeEnabled) KillTimer(NULL, autoTimerId);
-    UnregisterHotKey(NULL, HOTKEY_SCREENSHOT_ID);
-    UnregisterHotKey(NULL, HOTKEY_EXIT_ID);
-    UnregisterHotKey(NULL, HOTKEY_AUTO_ID);
-
-    // Завершение работы с GDI+
-    Gdiplus::GdiplusShutdown(gdiplusToken);
-
-    return (int)msg.wParam;
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
+    const int result = RunApplication(instance, show, TakeScreenshotAndSave);
+    Gdiplus::GdiplusShutdown(token);
+    return result;
 }
 
 // --- Реализация функций ---
@@ -236,6 +118,7 @@ void TakeScreenshotAndSave() {
     int screenWidth = 0, screenHeight = 0;
 
     try {
+        std::filesystem::create_directories(SAVE_DIRECTORY);
         // 1. Получаем РЕАЛЬНЫЕ размеры экрана (благодаря DPI Awareness)
         screenWidth = GetSystemMetrics(SM_CXSCREEN);
         screenHeight = GetSystemMetrics(SM_CYSCREEN);

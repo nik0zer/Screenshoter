@@ -30,7 +30,11 @@ func ControlInit(server C.int) C.int {
 	if err != nil {
 		return 0
 	}
-	if server != 0 && control.listen(":"+port) != nil {
+	address := ":" + port
+	if server == 2 {
+		address = "127.0.0.1:" + port
+	}
+	if server != 0 && control.listen(address) != nil {
 		return 0
 	}
 	return 1
