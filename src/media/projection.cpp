@@ -1,4 +1,5 @@
 #include "projection.hpp"
+#include "audio_input.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -213,14 +214,17 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
     }
     return true;
 }
-void Projection::addAudioInput(bool loopback) {
+GstElement *createProjectionAudioInput(bool loopback, GError **error) {
     std::string desc = hasElement("wasapi2src") ? "wasapi2src" : "wasapisrc";
     if (loopback)
         desc += " loopback=true";
     desc += " ! queue leaky=downstream max-size-time=100000000 ! audioconvert ! audioresample ! "
             "audio/x-raw,rate=48000,channels=2 ! volume volume=0.65";
+    return gst_parse_bin_from_description(desc.c_str(), TRUE, error);
+}
+void Projection::addAudioInput(bool loopback) {
     GError *e = nullptr;
-    auto *input = gst_parse_bin_from_description(desc.c_str(), TRUE, &e);
+    auto *input = createProjectionAudioInput(loopback, &e);
     const char *name = loopback ? "system-audio" : "microphone";
     if (e || !input) {
         post(peer, "warning", std::string(name) + " unavailable");
