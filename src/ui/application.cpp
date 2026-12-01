@@ -7,6 +7,7 @@
 #include "projection.hpp"
 #include "stop_button.hpp"
 #include "projection_notes.hpp"
+#include "note_mirror.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -26,6 +27,9 @@ struct Application {
     HINSTANCE instance{};
     SupervisorView view;
     ProjectionNotes notes;
+    noteMirror::Client mirrors;
+    bool notePeer = false;
+    ULONGLONG nextNoteSync = 0;
     int candidate = 0;
     HWND window{}, address{}, connect{}, disconnect{}, start{}, video{}, stop{};
     bool (*snapshot)(bool) = nullptr;
@@ -97,6 +101,9 @@ struct Application {
     }
     void resetMedia() {
         notes.clear();
+        mirrors.clear();
+        notePeer = false;
+        nextNoteSync = 0;
         run = 0;
         busy = false;
         startedAt = 0;
@@ -168,6 +175,13 @@ struct Application {
         KeepStopOnScreen(window, stop);
         SetWindowPos(view.devicesPage, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    void announceNoteScreen() {
+        RECT r = noteMirror::monitorRect();
+        int width = synthetic ? 320 : r.right - r.left, height = synthetic ? 180 : r.bottom - r.top;
+        if (width > 0 && height > 0)
+            send("state " + std::to_string(run) + " notes-v1 " + std::to_string(width) + " " +
+                 std::to_string(height));
+    }
     void message(std::string text) {
         std::string type = word(text);
         if (type == "start") {
@@ -206,7 +220,40 @@ struct Application {
         }
         if (type == "state" && text == "playing" && client()) {
             startedAt = 0;
+            notePeer = true;
+            announceNoteScreen();
             return;
+        }
+        if (type == "state" && run && !stopping) {
+            if (!client() && text.rfind("notes-v1 ", 0) == 0) {
+                text.erase(0, 9);
+                auto w = word(text);
+                int width = 0, height = 0;
+                auto a = std::from_chars(w.data(), w.data() + w.size(), width);
+                auto b = std::from_chars(text.data(), text.data() + text.size(), height);
+                if (a.ec == std::errc{} && a.ptr == w.data() + w.size() && b.ec == std::errc{} &&
+                    b.ptr == text.data() + text.size() && width > 0 && width <= 16384 && height > 0 &&
+                    height <= 16384) {
+                    notePeer = true;
+                    notes.setScreenSize({width, height});
+                }
+                return;
+            }
+            if (client() && notePeer && text.rfind("note-", 0) == 0) {
+                if (!mirrors.receive(text)) {
+                    mirrors.clear();
+                    notePeer = false;
+                    send("state " + std::to_string(run) + " notes-unavailable");
+                }
+                return;
+            }
+            if (!client() && text == "notes-unavailable") {
+                notePeer = false;
+                SetWindowTextW(
+                    window,
+                    L"Screenshoter Supervisor — клиент не может показать заметки отдельно от захвата");
+                return;
+            }
         }
         if (type == "state" && !client() && text.compare(0, 5, "warn ") == 0) {
             warning = text.substr(5);
@@ -387,6 +434,11 @@ struct Application {
                 else
                     syncViewer();
                 send("state " + std::to_string(run) + " playing");
+            }
+            if (!client() && notePeer && !stopping && GetTickCount64() >= nextNoteSync) {
+                nextNoteSync = GetTickCount64() + 30;
+                notes.synchronize(
+                    [this](std::string value) { send("state " + std::to_string(run) + " " + value); });
             }
         }
         if (startedAt && GetTickCount64() - startedAt > 20000) {
@@ -671,6 +723,12 @@ struct Application {
         case WM_MOVE:
             notes.followOwner();
             break;
+        case WM_DISPLAYCHANGE:
+            if (client() && run && notePeer) {
+                mirrors.reposition();
+                announceNoteScreen();
+            }
+            break;
         case WM_GETMINMAXINFO:
             if (!client()) {
                 auto *limits = (MINMAXINFO *)l;
@@ -747,6 +805,7 @@ struct Application {
             return 0;
         case WM_DESTROY:
             notes.clear();
+            mirrors.clear();
             if (borderRequest)
                 borderSettings(BorderCancel, &borderRequest);
             if (tray.cbSize)

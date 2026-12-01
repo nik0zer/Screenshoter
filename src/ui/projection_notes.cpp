@@ -1,4 +1,5 @@
 #include "projection_notes.hpp"
+#include "note_mirror.hpp"
 #include <commctrl.h>
 #include <richedit.h>
 #include <d2d1.h>
@@ -16,7 +17,6 @@ using Microsoft::WRL::ComPtr;
 constexpr wchar_t ClassName[] = L"ScreenshoterProjectionNotes";
 enum { Draft = 401, Add, Close };
 constexpr unsigned background = 0x202226, composer = 0x303338, bubble = 0x36393F, paper = 0xF5F5F3;
-constexpr BYTE panelOpacity = 160;
 constexpr COLORREF editorBackground = RGB(48, 51, 56);
 constexpr float top = 48, radius = 16;
 struct Entry {
@@ -24,11 +24,11 @@ struct Entry {
     ComPtr<IDWriteTextLayout> layout;
     float y{}, width{}, height{};
 };
-RECT videoBounds(HWND owner) {
+RECT videoBounds(HWND owner, SIZE screen) {
     RECT r{};
     GetClientRect(owner, &r);
     MapWindowPoints(owner, nullptr, reinterpret_cast<POINT *>(&r), 2);
-    return r;
+    return noteMirror::pictureRect(r, screen);
 }
 int scale(int value, UINT dpi) {
     return MulDiv(value, dpi, 96);
@@ -37,6 +37,14 @@ LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 struct Panel {
     HWND h{}, owner{}, edit{}, send{}, close{};
     std::vector<HWND> *siblings{};
+    SIZE screen{};
+    unsigned id{};
+    bool dirty = true, raised = false;
+    RECT sent{};
+    std::string image;
+    size_t offset{};
+    ULONGLONG retryAt{};
+    int imageWidth{}, imageHeight{};
     HFONT font{};
     UINT dpi = 96;
     // Left, top, width and height in owner-relative DIPs.
@@ -79,7 +87,9 @@ struct Panel {
         InvalidateRect(h, nullptr, FALSE);
     }
     void scrollTo(float value) {
-        scroll = std::clamp(value, 0.f, limit());
+        float next = std::clamp(value, 0.f, limit());
+        dirty |= scroll != next;
+        scroll = next;
         redraw();
     }
     HWND child(const wchar_t *cls, const wchar_t *label, int id, DWORD style) {
@@ -118,7 +128,7 @@ struct Panel {
         SetGestureConfig(h, 0, 1, &pan, sizeof(pan));
         SetGestureConfig(edit, 0, 1, &pan, sizeof(pan));
         setFont();
-        return SetLayeredWindowAttributes(h, 0, panelOpacity, LWA_ALPHA) != FALSE;
+        return SetLayeredWindowAttributes(h, 0, noteMirror::opacity, LWA_ALPHA) != FALSE;
     }
     void setFont() {
         dpi = GetDpiForWindow(h);
@@ -156,9 +166,10 @@ struct Panel {
         RECT r{};
         GetClientRect(h, &r);
         bool atEnd = scroll >= limit() - .5f;
-        const float oldWidth = width;
+        const float oldWidth = width, oldHeight = height;
         width = dip(r.right);
         height = dip(r.bottom);
+        dirty |= oldWidth != width || oldHeight != height;
         const float inputHeight = std::clamp((height - 78) / 6, 56.f, 100.f);
         composerY = height - 14 - inputHeight;
         auto place = [&](HWND c, float l, float t, float w, float ht) {
@@ -196,6 +207,7 @@ struct Panel {
         std::wstring s(n + 1, 0);
         s.resize(GetWindowTextW(edit, s.data(), n + 1));
         entries.push_back({std::move(s)});
+        dirty = true;
         measure(entries.back());
         SetWindowTextW(edit, L"");
         SetFocus(edit);
@@ -204,7 +216,7 @@ struct Panel {
     void follow() {
         if (IsIconic(owner))
             return;
-        RECT b = videoBounds(owner);
+        RECT b = videoBounds(owner, screen);
         int w = std::min<int>(b.right - b.left, scale(cx, GetDpiForWindow(owner)));
         int ht = std::min<int>(b.bottom - b.top, scale(cy, GetDpiForWindow(owner)));
         if (w <= 0 || ht <= 0)
@@ -271,6 +283,13 @@ struct Panel {
         line(21, 25, 27, 25, 1, 0xB8BDC3);
         label(L"Заметки", title.Get(), D2D1::RectF(42, 12, width - 50, 38), paper);
         line(15, 44, width - 15, 44, 1, 0x404347);
+        drawHistory();
+        round(13, composerY, width - 13, height - 13, 13, composer);
+        round(13.5f, composerY + .5f, width - 13.5f, height - 13.5f, 13,
+              GetFocus() == edit ? 0x777C83 : 0x55595E, true);
+        end();
+    }
+    void drawHistory() {
         target->PushAxisAlignedClip(D2D1::RectF(13, top, width - 7, top + viewport()),
                                     D2D1_ANTIALIAS_MODE_ALIASED);
         if (entries.empty()) {
@@ -292,10 +311,56 @@ struct Panel {
         if (limit() > 0)
             round(width - 14, thumbY(), width - 10, thumbY() + thumbHeight(), 2, 0x969BA2);
         target->PopAxisAlignedClip();
-        round(13, composerY, width - 13, height - 13, 13, composer);
-        round(13.5f, composerY + .5f, width - 13.5f, height - 13.5f, 13,
-              GetFocus() == edit ? 0x777C83 : 0x55595E, true);
-        end();
+    }
+    RECT historyRect() const {
+        RECT r{};
+        GetClientRect(h, &r);
+        r.top = std::min<LONG>(r.bottom, px(top));
+        r.bottom = std::min<LONG>(r.bottom, px(top + viewport()));
+        MapWindowPoints(h, nullptr, reinterpret_cast<POINT *>(&r), 2);
+        return r;
+    }
+    bool renderHistory(int w, int ht) {
+        float rasterScale = 1.f;
+        while (!noteMirror::validImage(w, ht) && w > 1 && ht > 1) {
+            w = (w + 1) / 2;
+            ht = (ht + 1) / 2;
+            rasterScale *= .5f;
+        }
+        if (!noteMirror::validImage(w, ht))
+            return false;
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!dc)
+            return false;
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -ht, 1, 32, BI_RGB};
+        void *bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (bitmap) {
+            auto old = SelectObject(dc, bitmap);
+            if (begin(dc, {0, 0, w, ht})) {
+                target->Clear(D2D1::ColorF(background));
+                target->SetTransform(D2D1::Matrix3x2F::Translation(0, -dip(px(top))) *
+                                     D2D1::Matrix3x2F::Scale(rasterScale, rasterScale));
+                round(.5f, .5f, width - .5f, height - .5f, radius, 0x64666A, true);
+                drawHistory();
+                target->SetTransform(D2D1::Matrix3x2F::Identity());
+                if (SUCCEEDED(target->EndDraw())) {
+                    GdiFlush();
+                    image = noteMirror::encode(bits, w, ht);
+                } else {
+                    brush.Reset();
+                    target.Reset();
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+        }
+        DeleteDC(dc);
+        imageWidth = w;
+        imageHeight = ht;
+        offset = 0;
+        return !image.empty();
     }
     void drawAction(const DRAWITEMSTRUCT &i) {
         if (!begin(i.hDC, i.rcItem))
@@ -374,7 +439,7 @@ struct Panel {
         }
         ClientToScreen(h, &p);
         int dx = p.x - press.x, dy = p.y - press.y;
-        RECT b = videoBounds(owner), r = initial;
+        RECT b = videoBounds(owner, screen), r = initial;
         int minW = std::min<int>(px(250), b.right - b.left), minH = std::min<int>(px(208), b.bottom - b.top);
         if (minW <= 0 || minH <= 0)
             return;
@@ -521,6 +586,7 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         p->layout();
         return 0;
     case WM_DPICHANGED:
+        p->dirty = true;
         p->setFont();
         p->layout();
         return 0;
@@ -562,8 +628,13 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         break;
     case WM_LBUTTONDOWN:
+        p->raised = true;
         p->startDrag({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
         return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) != WA_INACTIVE)
+            p->raised = true;
+        break;
     case WM_MOUSEMOVE:
         p->drag({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
         return 0;
@@ -616,7 +687,7 @@ HWND ProjectionNotes::open(HWND owner, POINT at) {
     c.lpszClassName = ClassName;
     if (!RegisterClassW(&c) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         return nullptr;
-    RECT b = videoBounds(owner);
+    RECT b = videoBounds(owner, screen);
     HWND window =
         CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, ClassName, L"Заметки", WS_POPUP | WS_CLIPCHILDREN,
                         b.left, b.top, 1, 1, owner, nullptr, c.hInstance, &windows);
@@ -624,9 +695,12 @@ HWND ProjectionNotes::open(HWND owner, POINT at) {
         return nullptr;
     windows.push_back(window);
     auto &p = *reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    p.id = ++nextId;
+    p.screen = screen;
     const auto d = GetDpiForWindow(owner);
-    p.x = MulDiv(at.x, 96, d);
-    p.y = MulDiv(at.y, 96, d);
+    ClientToScreen(owner, &at);
+    p.x = MulDiv(at.x - b.left, 96, d);
+    p.y = MulDiv(at.y - b.top, 96, d);
     p.follow();
     ShowWindow(window, SW_SHOW);
     SetActiveWindow(window);
@@ -637,6 +711,87 @@ void ProjectionNotes::followOwner() {
     for (HWND window : windows)
         if (IsWindowVisible(window))
             reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->follow();
+}
+void ProjectionNotes::setScreenSize(SIZE size) {
+    if (screen.cx == size.cx && screen.cy == size.cy)
+        return;
+    screen = size;
+    for (HWND window : windows)
+        reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->screen = size;
+    followOwner();
+}
+void ProjectionNotes::synchronize(const std::function<void(std::string)> &send) {
+    std::vector<Panel *> active;
+    std::vector<unsigned> ids;
+    for (HWND window : windows) {
+        auto *p = reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (active.size() < noteMirror::maxNotes && IsWindowVisible(window) && !IsIconic(p->owner) &&
+            !p->entries.empty()) {
+            active.push_back(p);
+            ids.push_back(p->id);
+        }
+    }
+    unsigned remaining = 8; // Leave room on the shared control channel for Stop and signalling.
+    for (auto it = published.begin(); it != published.end();) {
+        if (std::find(ids.begin(), ids.end(), *it) != ids.end()) {
+            ++it;
+            continue;
+        }
+        send("note-close " + std::to_string(*it));
+        it = published.erase(it);
+        if (!--remaining)
+            return;
+    }
+    unsigned chunks = 0;
+    for (auto *p : active) {
+        if (!remaining)
+            break;
+        const bool fresh = std::find(published.begin(), published.end(), p->id) == published.end();
+        if (fresh) {
+            p->image.clear();
+            p->dirty = true;
+            p->offset = 0;
+        }
+        auto body = p->historyRect();
+        auto pos = noteMirror::relativeRect(body, videoBounds(p->owner, p->screen));
+        pos.left = std::clamp<LONG>(pos.left, 0, noteMirror::unit);
+        pos.top = std::clamp<LONG>(pos.top, 0, noteMirror::unit);
+        pos.right = std::clamp<LONG>(pos.right, 0, noteMirror::unit);
+        pos.bottom = std::clamp<LONG>(pos.bottom, 0, noteMirror::unit);
+        if (IsRectEmpty(&pos))
+            continue;
+        auto id = std::to_string(p->id);
+        if (fresh || !EqualRect(&p->sent, &pos)) {
+            send("note-pos " + id + " " + std::to_string(pos.left) + " " + std::to_string(pos.top) + " " +
+                 std::to_string(pos.right) + " " + std::to_string(pos.bottom));
+            p->sent = pos;
+            if (fresh)
+                published.push_back(p->id);
+            --remaining;
+        }
+        if (remaining && p->raised) {
+            send("note-front " + id);
+            p->raised = false;
+            --remaining;
+        }
+        if (!remaining || chunks >= 4)
+            continue;
+        if (p->image.empty() && p->dirty && GetTickCount64() >= p->retryAt) {
+            p->dirty = !p->renderHistory(body.right - body.left, body.bottom - body.top);
+            p->retryAt = p->dirty ? GetTickCount64() + 1000 : 0;
+        }
+        if (!p->image.empty()) {
+            size_t count = std::min(noteMirror::chunk, p->image.size() - p->offset);
+            send("note-img " + id + " " + std::to_string(p->imageWidth) + " " +
+                 std::to_string(p->imageHeight) + " " + std::to_string(p->image.size()) + " " +
+                 std::to_string(p->offset) + " " + p->image.substr(p->offset, count));
+            p->offset += count;
+            ++chunks;
+            --remaining;
+            if (p->offset == p->image.size())
+                p->image.clear();
+        }
+    }
 }
 void ProjectionNotes::setVisible(bool visible) {
     for (HWND window : windows) {
@@ -652,6 +807,9 @@ bool ProjectionNotes::dialogMessage(MSG &msg) const {
     return std::find(windows.begin(), windows.end(), panel) != windows.end() && IsDialogMessageW(panel, &msg);
 }
 void ProjectionNotes::clear() {
+    published.clear();
+    nextId = 0;
+    screen = {};
     std::vector<HWND> closing;
     closing.swap(windows);
     for (HWND window : closing)

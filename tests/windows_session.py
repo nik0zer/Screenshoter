@@ -146,9 +146,23 @@ def scenario(path, env, capture_png=True):
         draft = ui.GetDlgItem(note, 401)
         value = c.create_unicode_buffer("Проверить подпись на графике")
         message(draft, 12, 0, c.addressof(value))
+        def mirrors():
+            return [h for h in windows(client.pid, "ScreenshoterNoteMirror") if ui.IsWindowVisible(h)]
+        assert not mirrors(), "draft became visible on the client"
         ui.PostMessageW(draft, 0x100, 13, 1)
         ui.PostMessageW(draft, 0x101, 13, 0xC0000001)
         wait(lambda: text(draft) == "", "Enter appended the note")
+        mirror = wait(mirrors, "first published history on client")[0]
+        assert not windows(client.pid, None, mirror), "client mirror has editor controls"
+        def bounds(h):
+            r = w.RECT()
+            ui.GetWindowRect(h, c.byref(r))
+            return r.left, r.top, r.right, r.bottom
+        initial = bounds(mirror)
+        message(note, 0x201, 1, (88 << 16) | 40)
+        message(note, 0x200, 1, (70 << 16) | 15)
+        message(note, 0x202, 0, (70 << 16) | 15)
+        wait(lambda: bounds(mirror) != initial, "client history followed the supervisor drag")
         message(draft, 12, 0, c.addressof(value))
         message(vw, 0x203, 1, (310 << 16) | 50)
         notes = windows(viewer.pid, "ScreenshoterProjectionNotes")
@@ -159,15 +173,20 @@ def scenario(path, env, capture_png=True):
         other_value = c.create_unicode_buffer("Вторая независимая заметка")
         message(other_draft, 12, 0, c.addressof(other_value))
         assert text(draft) == value.value
+        assert mirrors() == [mirror]
+        message(ui.GetDlgItem(other_note, 402), 0xF5)
+        wait(lambda: len(mirrors()) == 2, "independent second client history")
         message(vw, 0x111, 118)  # devices dashboard while streaming
         assert not any(ui.IsWindowVisible(h) for h in notes)
+        wait(lambda: not mirrors(), "client mirrors hidden on devices page")
         wait(lambda: ui.IsWindowVisible(start) and text(start) == "Вернуться к показу", "devices during projection")
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "return to running projection")
         assert all(ui.IsWindowVisible(h) for h in notes)
+        wait(lambda: len(mirrors()) == 2, "both histories restored")
         message(other_note, 0x10)
         assert windows(viewer.pid, "ScreenshoterProjectionNotes") == [note] and text(draft) == value.value
-        client_has_no_windows()
+        wait(lambda: len(mirrors()) == 1, "closing one note removed only its mirror")
         snapshot()
         click(stop)
         time.sleep(ui.GetDoubleClickTime()/1000 + .1)

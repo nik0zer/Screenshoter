@@ -161,8 +161,10 @@ bool Projection::open(bool sender, bool synthetic, uintptr_t videoWindow, std::s
                              "leaky-type=downstream ! ";
         graph += "queue leaky=downstream max-size-buffers=2 ! videoconvert ! videoscale ! videorate "
                  "drop-only=true ! ";
-        graph += synthetic ? "video/x-raw,format=I420,framerate=30/1 ! "
-                           : "video/x-raw,format=I420,width=1920,height=1080,framerate=30/1 ! ";
+        graph +=
+            synthetic
+                ? "video/x-raw,format=I420,framerate=30/1 ! "
+                : "video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1 ! ";
         graph += "vp8enc name=encoder deadline=1 cpu-used=8 threads=4 target-bitrate=4000000 "
                  "keyframe-max-dist=60 ! "
                  "rtpvp8pay pt=96 picture-id-mode=15-bit ! "

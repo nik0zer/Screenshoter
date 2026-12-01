@@ -1,4 +1,8 @@
 #include "../src/ui/projection_notes.hpp"
+#include "../src/ui/note_mirror.hpp"
+#include <glib.h>
+#include <zlib.h>
+#include <sstream>
 #include <windowsx.h>
 #include <richedit.h>
 #include <cstdint>
@@ -230,6 +234,49 @@ void run() {
     SendMessageW(p, WM_LBUTTONUP, 0, 0);
     auto resized = rect(p);
     require(resized.right == after.right + 40 && resized.bottom == after.bottom + 20, "corner resize");
+    // Both sides use the same video-relative position, including inner and outer letterboxing.
+    RECT picture=noteMirror::pictureRect({0,0,1200,900},{1600,1200});
+    require(picture.left==150 && picture.right==1050 && picture.top==112 && picture.bottom==787,
+            "4:3 desktop inside 16:9 video on a 4:3 viewer");
+    std::string packed;
+    int rasterWidth=0,rasterHeight=0;
+    size_t total=0;
+    auto sync=[&](std::string value) {
+        std::istringstream input(value);
+        std::string cmd,part;
+        unsigned id;
+        input>>cmd>>id;
+        if (cmd=="note-img") {
+            size_t offset;
+            input>>rasterWidth>>rasterHeight>>total>>offset>>part;
+            require(bool(input) && offset==packed.size(),"ordered history chunks");
+            packed+=part;
+        }
+    };
+    for (unsigned i=0;i<32 && (packed.empty() || packed.size()<total);++i) notes.synchronize(sync);
+    auto panel=capture(p);
+    int origin=MulDiv(48,GetDpiForWindow(p),96);
+    require(total && packed.size()==total && rasterWidth==panel.width && origin+rasterHeight<panel.height,
+            "body only, at native width");
+    gsize compressedBytes=0;
+    auto compressed=g_base64_decode(packed.c_str(),&compressedBytes);
+    std::vector<uint32_t> restored(size_t(rasterWidth)*rasterHeight);
+    uLongf bytes=static_cast<uLongf>(restored.size()*4);
+    require(uncompress(reinterpret_cast<Bytef*>(restored.data()),&bytes,compressed,
+                       static_cast<uLong>(compressedBytes))==Z_OK,"lossless body");
+    g_free(compressed);
+    size_t changed=0,ink=0;
+    for (int y=0;y<rasterHeight;++y)
+        for(int x=2;x<rasterWidth-2;++x) {
+            auto pixel=restored[size_t(y)*rasterWidth+x]&0xffffff;
+            changed+=pixel!=(panel.pixels[size_t(y+origin)*panel.width+x]&0xffffff);
+            ink+=(pixel&255)>150;
+        }
+    require(ink>20 && changed==0,"client bitmap exactly matches visible history pixels");
+    unsigned editsSent=0;
+    SetWindowTextW(e,L"private draft");
+    notes.synchronize([&](std::string){++editsSent;});
+    require(editsSent==0,"draft editing does not transmit a frame");
     notes.clear();
     DestroyWindow(owner);
 }

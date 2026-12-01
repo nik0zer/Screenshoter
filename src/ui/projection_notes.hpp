@@ -1,5 +1,7 @@
 #pragma once
 #include <windows.h>
+#include <functional>
+#include <string>
 #include <vector>
 
 class ProjectionNotes {
@@ -13,9 +15,14 @@ class ProjectionNotes {
     HWND open(HWND owner, POINT at);
     void followOwner();
     void setVisible(bool visible);
+    void setScreenSize(SIZE size);
+    void synchronize(const std::function<void(std::string)> &send);
     bool dialogMessage(MSG &msg) const;
     void clear();
 
   private:
     std::vector<HWND> windows;
+    std::vector<unsigned> published;
+    SIZE screen{};
+    unsigned nextId = 0;
 };

@@ -38,9 +38,9 @@ void DesktopSource::frame(const uint8_t *data, int w, int h, unsigned stride) {
         return;
     bool first = width == 0;
     if (w != width || h != height) {
-        auto *caps =
-            gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "BGRA", "width", G_TYPE_INT, w,
-                                "height", G_TYPE_INT, h, "framerate", GST_TYPE_FRACTION, 30, 1, nullptr);
+        auto *caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "BGRA", "width", G_TYPE_INT,
+                                         w, "height", G_TYPE_INT, h, "pixel-aspect-ratio", GST_TYPE_FRACTION,
+                                         1, 1, "framerate", GST_TYPE_FRACTION, 30, 1, nullptr);
         gst_app_src_set_caps(source, caps);
         gst_caps_unref(caps);
         width = w;
