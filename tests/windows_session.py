@@ -90,6 +90,15 @@ def scenario(path, env, capture_png=True):
         cw = wait(receiver, "client message receiver")
         client_has_no_windows()
         vw = wait(lambda: windows(viewer.pid, "ScreenshoterSupervisor"), "viewer startup")[0]
+        theme_ids = (124, 125, 126)  # System, Light, Dark
+        def checked_theme():
+            return [item for item in theme_ids if message(ui.GetDlgItem(vw, item), 0xF0)]
+        wait(lambda: ui.IsWindowVisible(ui.GetDlgItem(vw, theme_ids[0])), "theme options")
+        assert checked_theme() == [124], "new profiles should follow Windows"
+        for item in (126, 124, 125):
+            message(ui.GetDlgItem(vw, item), 0xF5)  # BM_CLICK on an actual radio button
+            assert checked_theme() == [item]
+
         def snapshot():
             if not capture_png:
                 return  # Win32 screen DCs are unavailable on an inactive desktop.
@@ -180,6 +189,9 @@ def scenario(path, env, capture_png=True):
         assert not any(ui.IsWindowVisible(h) for h in notes)
         wait(lambda: not mirrors(), "client mirrors hidden on devices page")
         wait(lambda: ui.IsWindowVisible(start) and text(start) == "Вернуться к показу", "devices during projection")
+        message(ui.GetDlgItem(vw, 126), 0xF5)
+        assert checked_theme() == [126]
+        assert text(draft) == value.value, "theme change discarded an open draft"
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "return to running projection")
         assert all(ui.IsWindowVisible(h) for h in notes)
@@ -220,6 +232,13 @@ def scenario(path, env, capture_png=True):
         wait(lambda: not ui.IsWindowVisible(start), "forgotten client disconnected")
         assert json.loads(book.read_text(encoding="utf-8")) == []
         assert message(ui.GetDlgItem(vw, 120), 0x18B) == 0  # LB_GETCOUNT
+        message(vw, 0x10)  # WM_CLOSE, restart the supervisor with the same profile.
+        viewer.wait(timeout=10)
+        viewer = subprocess.Popen([path / "ScreenshoterSupervisor.exe"], env=env)
+        vw = wait(lambda: windows(viewer.pid, "ScreenshoterSupervisor"), "viewer restart")[0]
+        wait(lambda: ui.IsWindowVisible(ui.GetDlgItem(vw, 126)), "theme options after restart")
+        assert checked_theme() == [126], "explicit theme was lost after restart"
+        print("PASS: theme controls, live change during projection and persisted preference")
         print("PASS: paired, renamed, preserved session on failed switch, projected, dragged and double-clicked Stop, restarted by hotkey, reconnected by saved key and forgot the device")
     except Exception:
         for p in (client,viewer):

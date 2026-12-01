@@ -74,7 +74,7 @@ add_library(projection_ui STATIC src/ui/application.cpp src/ui/stop_button.cpp s
 add_dependencies(projection_ui control_archive)
 target_compile_definitions(projection_ui PRIVATE UNICODE _UNICODE NOMINMAX)
 target_include_directories(projection_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(projection_ui PUBLIC projection_media PkgConfig::NOTE_ZLIB "${CONTROL_ARCHIVE}" ws2_32 bcrypt ntdll winmm shell32 dnsapi iphlpapi d2d1 dwrite comctl32)
+target_link_libraries(projection_ui PUBLIC projection_media PkgConfig::NOTE_ZLIB "${CONTROL_ARCHIVE}" ws2_32 bcrypt ntdll winmm shell32 dnsapi iphlpapi d2d1 dwrite comctl32 dwmapi advapi32)
 target_link_libraries(ScreenshoterClient PRIVATE projection_ui)
 target_link_libraries(ScreenshoterSupervisor PRIVATE projection_ui)
 

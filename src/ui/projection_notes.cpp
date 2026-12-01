@@ -1,5 +1,6 @@
 #include "projection_notes.hpp"
 #include "note_mirror.hpp"
+#include "supervisor_theme.hpp"
 #include <commctrl.h>
 #include <richedit.h>
 #include <d2d1.h>
@@ -16,8 +17,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr wchar_t ClassName[] = L"ScreenshoterProjectionNotes";
 enum { Draft = 401, Add, Close };
-constexpr unsigned background = 0x202226, composer = 0x303338, bubble = 0x36393F, paper = 0xF5F5F3;
-constexpr COLORREF editorBackground = RGB(48, 51, 56);
+constexpr unsigned background = 0x202226, bubble = 0x36393F, paper = 0xF5F5F3;
 constexpr float top = 48, radius = 16;
 struct Entry {
     std::wstring text;
@@ -35,6 +35,7 @@ int scale(int value, UINT dpi) {
 }
 LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 struct Panel {
+    const SupervisorColors *chrome = &darkColors;
     HWND h{}, owner{}, edit{}, send{}, close{};
     std::vector<HWND> *siblings{};
     SIZE screen{};
@@ -121,7 +122,6 @@ struct Panel {
             return false;
         SendMessageW(edit, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTILEVELUNDO, 0);
         SendMessageW(edit, EM_EXLIMITTEXT, 0, 0x7ffffffe);
-        SendMessageW(edit, EM_SETBKGNDCOLOR, 0, editorBackground);
         SendMessageW(edit, EM_SETEVENTMASK, 0, SendMessageW(edit, EM_GETEVENTMASK, 0, 0) | ENM_CHANGE);
         EnableWindow(send, FALSE);
         GESTURECONFIG pan{GID_PAN, GC_PAN | GC_PAN_WITH_SINGLE_FINGER_VERTICALLY | GC_PAN_WITH_INERTIA, 0};
@@ -141,11 +141,23 @@ struct Panel {
         if (font)
             DeleteObject(font);
         font = next;
+        updateEditorColors();
+    }
+    void updateEditorColors() {
+        SendMessageW(edit, EM_SETBKGNDCOLOR, 0, gdiColor(chrome->field));
         CHARFORMAT2W format{};
         format.cbSize = sizeof(format);
         format.dwMask = CFM_COLOR;
-        format.crTextColor = RGB(245, 245, 243);
+        format.crTextColor = gdiColor(chrome->ink);
         SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&format));
+    }
+    void setDarkTheme(bool dark) {
+        const auto *next = dark ? &darkColors : &lightColors;
+        if (next != chrome) {
+            chrome = next;
+            updateEditorColors();
+            RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
     }
     void measure(Entry &e) {
         float maxWidth = std::max(8.f, width - 86.f);
@@ -276,17 +288,24 @@ struct Panel {
         GetClientRect(h, &r);
         if (!begin(dc, r))
             return;
-        target->Clear(D2D1::ColorF(background));
+        target->Clear(D2D1::ColorF(chrome->paper));
+        round(.5f, .5f, width - .5f, height - .5f, radius, chrome->fieldBorder, true);
+        round(18, 16, 32, 31, 2, chrome->muted, true);
+        line(21, 21, 29, 21, 1, chrome->muted);
+        line(21, 25, 27, 25, 1, chrome->muted);
+        label(L"Заметки", title.Get(), D2D1::RectF(42, 12, width - 50, 38), chrome->ink);
+        line(15, 44, width - 15, 44, 1, chrome->line);
+        // Keep the published strip an exact preview of the client's translucent note.
+        const auto strip = D2D1::RectF(0, dip(px(top)), width, dip(px(top + viewport())));
+        target->PushAxisAlignedClip(strip, D2D1_ANTIALIAS_MODE_ALIASED);
+        color(background);
+        target->FillRectangle(strip, brush.Get());
         round(.5f, .5f, width - .5f, height - .5f, radius, 0x64666A, true);
-        round(18, 16, 32, 31, 2, 0xB8BDC3, true);
-        line(21, 21, 29, 21, 1, 0xB8BDC3);
-        line(21, 25, 27, 25, 1, 0xB8BDC3);
-        label(L"Заметки", title.Get(), D2D1::RectF(42, 12, width - 50, 38), paper);
-        line(15, 44, width - 15, 44, 1, 0x404347);
         drawHistory();
-        round(13, composerY, width - 13, height - 13, 13, composer);
+        target->PopAxisAlignedClip();
+        round(13, composerY, width - 13, height - 13, 13, chrome->field);
         round(13.5f, composerY + .5f, width - 13.5f, height - 13.5f, 13,
-              GetFocus() == edit ? 0x777C83 : 0x55595E, true);
+              GetFocus() == edit ? chrome->accent : chrome->fieldBorder, true);
         end();
     }
     void drawHistory() {
@@ -369,21 +388,22 @@ struct Panel {
                     mx = w / 2, my = ht / 2;
         const bool add = i.CtlID == Add, pushed = i.itemState & ODS_SELECTED,
                    focused = i.itemState & ODS_FOCUS;
-        target->Clear(D2D1::ColorF(add ? composer : background));
+        target->Clear(D2D1::ColorF(add ? chrome->field : chrome->paper));
         if (add) {
-            round(1, 1, w - 1, ht - 1, mx, canSend ? (pushed ? 0xC6C9CE : paper) : 0x494D53);
-            unsigned fg = canSend ? background : 0xA5A9B0;
+            round(1, 1, w - 1, ht - 1, mx,
+                  canSend ? (pushed ? chrome->accentDown : chrome->accent) : chrome->disabled);
+            unsigned fg = canSend ? chrome->onAccent : chrome->muted;
             line(mx, my + 6, mx, my - 6, 1.8f, fg);
             line(mx, my - 6, mx - 5, my - 1, 1.8f, fg);
             line(mx, my - 6, mx + 5, my - 1, 1.8f, fg);
         } else {
             if (pushed)
-                round(1, 1, w - 1, ht - 1, 8, bubble);
-            line(mx - 4, my - 4, mx + 4, my + 4, 1.5f, 0xD4D5D6);
-            line(mx + 4, my - 4, mx - 4, my + 4, 1.5f, 0xD4D5D6);
+                round(1, 1, w - 1, ht - 1, 8, chrome->down);
+            line(mx - 4, my - 4, mx + 4, my + 4, 1.5f, chrome->ink);
+            line(mx + 4, my - 4, mx - 4, my + 4, 1.5f, chrome->ink);
         }
         if (focused)
-            round(.5f, .5f, w - .5f, ht - .5f, add ? mx : 8, 0xAAB3BD, true);
+            round(.5f, .5f, w - .5f, ht - .5f, add ? mx : 8, chrome->accent, true);
         end();
     }
     int hit(POINT p) const {
@@ -550,7 +570,7 @@ LRESULT CALLBACK editProc(HWND edit, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD
                 RECT r{};
                 SendMessageW(edit, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&r));
                 SelectObject(dc, p.font);
-                SetTextColor(dc, RGB(165, 168, 173));
+                SetTextColor(dc, gdiColor(p.chrome->muted));
                 SetBkMode(dc, TRANSPARENT);
                 DrawTextW(dc, L"Напишите заметку…", -1, &r,
                           DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -607,9 +627,9 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_CTLCOLOREDIT: {
         HDC dc = reinterpret_cast<HDC>(w);
-        SetTextColor(dc, RGB(245, 245, 243));
-        SetBkColor(dc, editorBackground);
-        SetDCBrushColor(dc, editorBackground);
+        SetTextColor(dc, gdiColor(p->chrome->ink));
+        SetBkColor(dc, gdiColor(p->chrome->field));
+        SetDCBrushColor(dc, gdiColor(p->chrome->field));
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     case WM_COMMAND:
@@ -695,6 +715,7 @@ HWND ProjectionNotes::open(HWND owner, POINT at) {
         return nullptr;
     windows.push_back(window);
     auto &p = *reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    p.setDarkTheme(darkTheme);
     p.id = ++nextId;
     p.screen = screen;
     const auto d = GetDpiForWindow(owner);
@@ -706,6 +727,11 @@ HWND ProjectionNotes::open(HWND owner, POINT at) {
     SetActiveWindow(window);
     SetFocus(p.edit);
     return window;
+}
+void ProjectionNotes::setDarkTheme(bool dark) {
+    darkTheme = dark;
+    for (HWND window : windows)
+        reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->setDarkTheme(dark);
 }
 void ProjectionNotes::followOwner() {
     for (HWND window : windows)

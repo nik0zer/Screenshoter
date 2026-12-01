@@ -277,6 +277,17 @@ void run() {
     SetWindowTextW(e,L"private draft");
     notes.synchronize([&](std::string){++editsSent;});
     require(editsSent==0,"draft editing does not transmit a frame");
+    notes.setDarkTheme(false);
+    auto lightPanel = capture(p);
+    require(lightPanel.pixels[lightPanel.width * 6 + 70] != panel.pixels[panel.width * 6 + 70],
+            "note header picks up the supervisor palette");
+    for (int y = origin; y < origin + rasterHeight; ++y)
+        for (int x = 0; x < panel.width; ++x)
+            require(lightPanel.pixels[size_t(y) * panel.width + x] ==
+                        panel.pixels[size_t(y) * panel.width + x],
+                    "switching the editor theme must preserve the published strip");
+    notes.synchronize([&](std::string) { ++editsSent; });
+    require(editsSent == 0, "supervisor theme changes stay local");
     notes.clear();
     DestroyWindow(owner);
 }

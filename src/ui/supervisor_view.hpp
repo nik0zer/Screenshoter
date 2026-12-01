@@ -1,5 +1,5 @@
 #pragma once
-#include <windows.h>
+#include "supervisor_theme.hpp"
 #include <commctrl.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -30,7 +30,10 @@ enum Action {
     DeviceList,
     AddressEdit,
     AliasEdit,
-    PairCode
+    PairCode,
+    ThemeSystem,
+    ThemeLight,
+    ThemeDark
 };
 struct SavedDevice {
     std::wstring key, name, ip, mac;
@@ -46,7 +49,10 @@ class SupervisorView {
     void reload(bool selectActive = false);
     void paint(HDC dc);
     void drawItem(const DRAWITEMSTRUCT &item);
-    HBRUSH editColors(HDC dc);
+    HBRUSH controlColors(HDC dc, HWND control) const;
+    void chooseTheme(int action);
+    void applyTheme();
+    bool darkTheme() const { return colors == &darkColors; }
     void showMenu(POINT pt);
     void beginRename();
     bool storeName();
@@ -82,7 +88,10 @@ class SupervisorView {
     UINT dpi = 96;
     int width = 880, height = 520, rail = 240, left = 280, content = 560, form = 226;
     HFONT nativeFont{};
-    HBRUSH whiteBrush{};
+    std::array<HWND, 3> themeButtons{};
+    SupervisorTheme theme = SupervisorTheme::System;
+    const SupervisorColors *colors = &lightColors;
+    std::wstring settingsPath;
     ID2D1Factory *factory{};
     IDWriteFactory *writer{};
     ID2D1DCRenderTarget *surface{};

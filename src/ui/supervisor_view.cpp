@@ -3,11 +3,20 @@
 #include "control.h"
 #include <algorithm>
 #include <sstream>
+#include <cstdlib>
+#include <dwmapi.h>
 #include <windowsx.h>
 
 namespace {
-constexpr unsigned paper = 0xFAFBFC, sidebar = 0xE9EFF3, ink = 0x172C3C, muted = 0x4C6476, line = 0xCBDAE2,
-                   accent = 0x215B9B, selectedBg = 0xD4E3EF, white = 0xFFFFFF, green = 0x227354;
+constexpr const wchar_t *themeLabels[] = {L"Как на устройстве", L"Светлая", L"Тёмная"};
+constexpr const wchar_t *themeValues[] = {L"system", L"light", L"dark"};
+bool windowsAppsAreDark() {
+    DWORD light = 1, bytes = sizeof(light);
+    return RegGetValueW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes) == ERROR_SUCCESS &&
+           !light;
+}
 D2D1_COLOR_F color(unsigned rgb) {
     return D2D1::ColorF(rgb);
 }
@@ -23,6 +32,25 @@ std::wstring windowText(HWND h) {
     GetWindowTextW(h, s.data(), n + 1);
     s.resize(n);
     return s;
+}
+LRESULT CALLBACK themeRadio(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    if (m == WM_PAINT || m == WM_PRINTCLIENT) {
+        PAINTSTRUCT ps{};
+        DRAWITEMSTRUCT item{};
+        item.hDC = m == WM_PAINT ? BeginPaint(h, &ps) : reinterpret_cast<HDC>(w);
+        item.hwndItem = h;
+        item.CtlID = GetDlgCtrlID(h);
+        GetClientRect(h, &item.rcItem);
+        if (GetFocus() == h && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
+            item.itemState |= ODS_FOCUS;
+        reinterpret_cast<SupervisorView *>(data)->drawItem(item);
+        if (m == WM_PAINT)
+            EndPaint(h, &ps);
+        return 0;
+    }
+    if (m == WM_ERASEBKGND)
+        return 1;
+    return DefSubclassProc(h, m, w, l);
 }
 LRESULT CALLBACK mouseButton(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     if (m == WM_MOUSEMOVE && !GetPropW(h, L"ScreenshoterHover")) {
@@ -112,7 +140,15 @@ bool SupervisorView::create(HWND p) {
         formats[i]->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         formats[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
-    whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+    if (const auto *dir = _wgetenv(L"LOCALAPPDATA")) {
+        settingsPath = std::wstring(dir) + L"\\Screenshoter\\supervisor\\appearance.ini";
+        wchar_t value[32]{};
+        GetPrivateProfileStringW(L"Appearance", L"Theme", L"system", value, 32, settingsPath.c_str());
+        if (wcscmp(value, themeValues[1]) == 0)
+            theme = SupervisorTheme::Light;
+        else if (wcscmp(value, themeValues[2]) == 0)
+            theme = SupervisorTheme::Dark;
+    }
     address = child(L"EDIT", L"", AddressEdit, ES_AUTOHSCROLL | WS_TABSTOP);
     SetWindowSubclass(address, editKeys, 1, 0);
     SendMessageW(address, EM_SETCUEBANNER, TRUE, (LPARAM)L"Например, 192.168.1.20");
@@ -151,6 +187,16 @@ bool SupervisorView::create(HWND p) {
         L"Двойной щелчок — остановить показ. Удерживайте и тяните, чтобы переместить кнопку.");
     SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
     SendMessage(tooltip, TTM_SETMAXTIPWIDTH, 0, 360);
+    for (int i = 0; i < 3; ++i) {
+        auto h = child(L"BUTTON", themeLabels[i], ThemeSystem + i,
+                       BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP | WS_TABSTOP : 0));
+        if (!h || !SetWindowSubclass(h, themeRadio, 1, reinterpret_cast<DWORD_PTR>(this)))
+            return false;
+        SetWindowSubclass(h, mouseButton, 1, 0);
+        themeButtons[i] = h;
+    }
+    CheckRadioButton(parent, ThemeSystem, ThemeDark, ThemeSystem + static_cast<int>(theme));
+    applyTheme();
     dpiChanged();
     return address && list && accept && tooltip && stop;
 }
@@ -163,8 +209,6 @@ SupervisorView::~SupervisorView() {
     release(factory);
     if (nativeFont)
         DeleteObject(nativeFont);
-    if (whiteBrush)
-        DeleteObject(whiteBrush);
 }
 void SupervisorView::dpiChanged() {
     dpi = GetDpiForWindow(parent);
@@ -211,8 +255,12 @@ void SupervisorView::layout() {
     place(code, left, form + 50, content, 42);
     place(accept, left, form + 157, 146, 38);
     place(decline, left + 156, form + 157, 96, 38);
-    place(feedback, left, form + 137, content, std::max(44, height - form - 150));
+    place(feedback, left, form + 137, content, std::max(25, height - form - 203));
     place(devicesPage, width - 130, 12, 116, 34);
+    const int options = left + content - 290;
+    place(themeButtons[0], options, height - 48, 130, 32);
+    place(themeButtons[1], options + 133, height - 48, 77, 32);
+    place(themeButtons[2], options + 213, height - 48, 77, 32);
     InvalidateRect(parent, nullptr, FALSE);
 }
 void SupervisorView::refresh() {
@@ -231,6 +279,8 @@ void SupervisorView::refresh() {
     for (HWND h : {alias, save, cancel})
         show(h, home && editing);
     show(devicesPage, inVideo);
+    for (HWND h : themeButtons)
+        show(h, home);
     SetWindowTextW(connect, connecting ? L"Подключение…" : linked ? L"Переподключиться" : L"Подключиться");
     SetWindowTextW(start, playing ? L"Вернуться к показу" : L"Projection");
     SetWindowTextW(code, pairValue.c_str());
@@ -349,10 +399,36 @@ bool SupervisorView::storeName() {
     reload();
     return true;
 }
-HBRUSH SupervisorView::editColors(HDC dc) {
-    SetTextColor(dc, RGB(23, 44, 60));
-    SetBkColor(dc, RGB(255, 255, 255));
-    return whiteBrush;
+void SupervisorView::chooseTheme(int action) {
+    theme = static_cast<SupervisorTheme>(action - ThemeSystem);
+    CheckRadioButton(parent, ThemeSystem, ThemeDark, action);
+    applyTheme();
+    if (settingsPath.empty() ||
+        !WritePrivateProfileStringW(L"Appearance", L"Theme", themeValues[action - ThemeSystem],
+                                    settingsPath.c_str()))
+        showNotice(L"Не удалось сохранить тему для следующего запуска.");
+}
+void SupervisorView::applyTheme() {
+    const BOOL dark =
+        theme == SupervisorTheme::Dark || (theme == SupervisorTheme::System && windowsAppsAreDark());
+    colors = dark ? &darkColors : &lightColors;
+    constexpr DWORD darkFrame = 20, captionColor = 35, captionTextColor = 36;
+    DwmSetWindowAttribute(parent, darkFrame, &dark, sizeof(dark));
+    const COLORREF caption = gdiColor(colors->sidebar), captionText = gdiColor(colors->ink);
+    DwmSetWindowAttribute(parent, captionColor, &caption, sizeof(caption));
+    DwmSetWindowAttribute(parent, captionTextColor, &captionText, sizeof(captionText));
+    SendMessageW(tooltip, TTM_SETTIPBKCOLOR, gdiColor(colors->field), 0);
+    SendMessageW(tooltip, TTM_SETTIPTEXTCOLOR, gdiColor(colors->ink), 0);
+    RedrawWindow(parent, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+HBRUSH SupervisorView::controlColors(HDC dc, HWND control) const {
+    unsigned bg = control == list                          ? colors->sidebar
+                  : control == address || control == alias ? colors->field
+                                                           : colors->paper;
+    SetTextColor(dc, gdiColor(control == feedback ? colors->muted : colors->ink));
+    SetBkColor(dc, gdiColor(bg));
+    SetDCBrushColor(dc, gdiColor(bg));
+    return reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH));
 }
 
 bool SupervisorView::beginDraw(HDC dc, const RECT &rc) {
@@ -364,7 +440,7 @@ bool SupervisorView::beginDraw(HDC dc, const RECT &rc) {
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
         if (FAILED(factory->CreateDCRenderTarget(&properties, &surface)))
             return false;
-        if (FAILED(surface->CreateSolidColorBrush(color(ink), &brush))) {
+        if (FAILED(surface->CreateSolidColorBrush(color(colors->ink), &brush))) {
             release(surface);
             return false;
         }
@@ -419,61 +495,64 @@ void SupervisorView::paint(HDC dc) {
     GetClientRect(parent, &rc);
     if (!beginDraw(dc, rc))
         return;
-    surface->Clear(color(paper));
-    box(0, 0, (float)rail, (float)height, sidebar);
-    box(rail - 1, 0, 1, height, line);
-    box(20, 23, 33, 33, accent, 8);
-    monitor(27, 32, 19, white);
-    text(L"Screenshoter", 63, 18, rail - 69, 43, 2, ink);
-    text(L"Мои устройства", 19, 75, rail - 75, 28, 1, muted);
-    text(std::to_wstring(devices.size()), rail - 52, 75, 32, 28, 1, muted, true);
+    surface->Clear(color(colors->paper));
+    box(0, 0, (float)rail, (float)height, colors->sidebar);
+    box(rail - 1, 0, 1, height, colors->line);
+    box(20, 23, 33, 33, colors->accent, 8);
+    monitor(27, 32, 19, colors->onAccent);
+    text(L"Screenshoter", 63, 18, rail - 69, 43, 2, colors->ink);
+    text(L"Мои устройства", 19, 75, rail - 75, 28, 1, colors->muted);
+    text(std::to_wstring(devices.size()), rail - 52, 75, 32, 28, 1, colors->muted, true);
     if (devices.empty()) {
-        monitor(23, 130, 25, muted);
-        text(L"Пока нет устройств", 21, 166, rail - 38, 25, 1, ink);
-        text(L"Здесь появятся ноутбуки", 21, 194, rail - 34, 20, 0, muted);
-        text(L"после первого сопряжения.", 21, 213, rail - 34, 20, 0, muted);
+        monitor(23, 130, 25, colors->muted);
+        text(L"Пока нет устройств", 21, 166, rail - 38, 25, 1, colors->ink);
+        text(L"Здесь появятся ноутбуки", 21, 194, rail - 34, 20, 0, colors->muted);
+        text(L"после первого сопряжения.", 21, 213, rail - 34, 20, 0, colors->muted);
     } else {
         int bottom = height - 146;
-        box(18, bottom, rail - 36, 1, line);
+        box(18, bottom, rail - 36, 1, colors->line);
         auto d = selected();
         if (editingKey.empty()) {
-            text(L"Отпечаток ключа", 19, bottom + 9, rail - 36, 18, 0, muted);
+            text(L"Отпечаток ключа", 19, bottom + 9, rail - 36, 18, 0, colors->muted);
             auto key = d.key.substr(0, 20);
             if (!key.empty())
                 key = key.substr(0, 10) + L" " + key.substr(10) + L"…";
-            text(key, 19, bottom + 29, rail - 36, 24, 1, ink);
+            text(key, 19, bottom + 29, rail - 36, 24, 1, colors->ink);
             text(d.mac.empty() ? L"MAC недоступен" : L"MAC  " + d.mac, 19, bottom + 54, rail - 33, 22, 0,
-                 muted);
+                 colors->muted);
         } else
-            text(L"Имя устройства", 19, bottom + 12, rail - 38, 24, 1, ink);
+            text(L"Имя устройства", 19, bottom + 12, rail - 38, 24, 1, colors->ink);
     }
-    text(L"Соединение", left, 18, content - 158, 35, 2, ink);
+    text(L"Соединение", left, 18, content - 158, 35, 2, colors->ink);
+    box(left, height - 61, content, 1, colors->line);
+    text(L"Тема", left, height - 48, content - 298, 32, 1, colors->muted);
     auto state = linked ? L"Подключено" : connecting ? L"Подключение…" : L"Нет подключения";
     float sx = left + content - 145;
-    box(sx, 33, 8, 8, linked ? green : 0x8293A0, 4);
-    text(state, sx + 15, 20, 132, 34, 1, muted);
+    box(sx, 33, 8, 8, linked ? colors->connected : colors->offline, 4);
+    text(state, sx + 15, 20, 132, 34, 1, colors->muted);
     int hero = form - 151;
-    box(left, hero, 66, 59, linked ? 0xDDEDE6 : 0xE2EBF2, 9);
-    monitor(left + 14, hero + 15, 38, linked ? green : accent);
+    box(left, hero, 66, 59, linked ? colors->connectedBg : colors->idleBg, 9);
+    monitor(left + 14, hero + 15, 38, linked ? colors->connected : colors->accent);
     std::wstring title = linked ? nameFor(activeKey) : L"Подключение к клиенту";
     if (linked && title.empty())
         title = peerIP;
-    text(title, left + 82, hero - 3, content - 82, 40, 3, ink);
+    text(title, left + 82, hero - 3, content - 82, 40, 3, colors->ink);
     text(linked ? peerIP : L"Введите адрес или выберите устройство слева.", left + 83, hero + 36,
-         content - 83, 24, 1, muted);
-    box(left, form, content, 1, line);
+         content - 83, 24, 1, colors->muted);
+    box(left, form, content, 1, colors->line);
     if (pairId) {
-        text(L"Сопряжение с " + targetIP, left, form + 13, content, 34, 2, ink);
-        text(L"Сверьте код в меню клиента возле часов.", left, form + 97, content, 23, 1, ink);
+        text(L"Сопряжение с " + targetIP, left, form + 13, content, 34, 2, colors->ink);
+        text(L"Сверьте код в меню клиента возле часов.", left, form + 97, content, 23, 1, colors->ink);
         text(pairNote.empty() ? L"На ноутбуке выберите «Разрешить этому супервайзеру…»." : pairNote, left,
-             form + 120, content, 28, 0, muted);
+             form + 120, content, 28, 0, colors->muted);
     } else {
         text(linked ? L"Подключиться к другому устройству" : L"Подключиться по IP", left, form + 15, content,
-             38, 2, ink);
-        text(L"IPv4-адрес клиента", left, form + 53, content, 22, 0, muted);
+             38, 2, colors->ink);
+        text(L"IPv4-адрес клиента", left, form + 53, content, 22, 0, colors->muted);
         int buttonWidth = width < 820 ? 132 : 152;
-        box(left, form + 80, content - buttonWidth - 12, 42, white, 5);
-        border(left, form + 80, content - buttonWidth - 12, 42, GetFocus() == address ? accent : 0x9EAFBB, 5);
+        box(left, form + 80, content - buttonWidth - 12, 42, colors->field, 5);
+        border(left, form + 80, content - buttonWidth - 12, 42,
+               GetFocus() == address ? colors->accent : colors->fieldBorder, 5);
     }
     endDraw();
 }
@@ -484,14 +563,14 @@ void SupervisorView::drawListRow(const DRAWITEMSTRUCT &i) {
     bool sel = i.itemState & ODS_SELECTED;
     auto &d = devices[n];
     float w = (i.rcItem.right - i.rcItem.left) * 96.f / dpi;
-    surface->Clear(color(sidebar));
+    surface->Clear(color(colors->sidebar));
     if (sel)
-        box(0, 1, w, 55, selectedBg, 6);
-    monitor(11, 21, 21, d.key == activeKey && linked ? green : muted);
-    text(d.name, 43, 6, w - 53, 25, 1, ink);
-    text(d.ip.empty() ? L"Адрес пока неизвестен" : d.ip, 43, 31, w - 51, 18, 0, muted);
+        box(0, 1, w, 55, colors->selection, 6);
+    monitor(11, 21, 21, d.key == activeKey && linked ? colors->connected : colors->muted);
+    text(d.name, 43, 6, w - 53, 25, 1, colors->ink);
+    text(d.ip.empty() ? L"Адрес пока неизвестен" : d.ip, 43, 31, w - 51, 18, 0, colors->muted);
     if (i.itemState & ODS_FOCUS)
-        border(1, 2, w - 2, 53, accent, 5);
+        border(1, 2, w - 2, 53, colors->accent, 5);
 }
 void SupervisorView::drawItem(const DRAWITEMSTRUCT &i) {
     if (!beginDraw(i.hDC, i.rcItem))
@@ -502,17 +581,30 @@ void SupervisorView::drawItem(const DRAWITEMSTRUCT &i) {
         const bool pressed = (i.itemState & ODS_SELECTED) != 0;
         const bool hovered = (i.itemState & ODS_HOTLIGHT) != 0;
         const bool awaitingSecondClick = (i.itemState & ODS_CHECKED) != 0;
-        constexpr unsigned coral = 0xFF8177;
-        surface->Clear(color(pressed ? 0x10212C : hovered ? 0x273D4A : 0x192B37));
-        border(0, 0, w, h, awaitingSecondClick ? coral : 0x83949F, 11);
-        box(14, (h - 13) / 2, 13, 13, coral, 3);
-        text(L"Stop", 35, 0, 46, h, 2, white);
-        box(w - 31, 10, 1, h - 20, 0x536673);
+        surface->Clear(color(pressed ? colors->down : hovered ? colors->hover : colors->field));
+        border(0, 0, w, h, awaitingSecondClick ? colors->stop : colors->fieldBorder, 11);
+        box(14, (h - 13) / 2, 13, 13, colors->stop, 3);
+        text(L"Stop", 35, 0, 46, h, 2, colors->ink);
+        box(w - 31, 10, 1, h - 20, colors->line);
         for (int row = -1; row <= 1; ++row) {
             const float y = h / 2 + row * 5 - 1.25f;
-            box(w - 21, y, 2.5f, 2.5f, 0xB5C4CD, 1.25f);
-            box(w - 16, y, 2.5f, 2.5f, 0xB5C4CD, 1.25f);
+            box(w - 21, y, 2.5f, 2.5f, colors->muted, 1.25f);
+            box(w - 16, y, 2.5f, 2.5f, colors->muted, 1.25f);
         }
+        endDraw();
+        return;
+    }
+    if (i.CtlID >= ThemeSystem && i.CtlID <= ThemeDark) {
+        const bool checked = SendMessageW(i.hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const bool hover = GetPropW(i.hwndItem, L"ScreenshoterHover") != nullptr;
+        surface->Clear(color(colors->paper));
+        box(0, 0, w, h, checked ? colors->selection : hover ? colors->hover : colors->paper, 6);
+        if (checked)
+            box((w - 16) / 2, h - 5, 16, 2, colors->accent, 1);
+        text(themeLabels[i.CtlID - ThemeSystem], 3, 0, w - 6, h - 2, 1, checked ? colors->accent : colors->muted,
+             true);
+        if (i.itemState & ODS_FOCUS)
+            border(2, 2, w - 4, h - 4, colors->accent, 4);
         endDraw();
         return;
     }
@@ -522,29 +614,33 @@ void SupervisorView::drawItem(const DRAWITEMSTRUCT &i) {
         return;
     }
     if (i.CtlID == PairCode) {
-        surface->Clear(color(0xE4EFF7));
-        text(pairValue, 13, 0, w - 26, h, 4, accent);
+        surface->Clear(color(colors->idleBg));
+        text(pairValue, 13, 0, w - 26, h, 4, colors->accent);
         endDraw();
         return;
     }
     bool primary = i.CtlID == Start || i.CtlID == AcceptCode || (i.CtlID == Connect && !linked);
-    bool dark = i.CtlID == DevicesPage, side = i.CtlID == SelectSaved || i.CtlID == SavedMenu ||
-                                               i.CtlID == CancelRename || i.CtlID == SaveName;
+    bool side =
+        i.CtlID == SelectSaved || i.CtlID == SavedMenu || i.CtlID == CancelRename || i.CtlID == SaveName;
     bool down = i.itemState & ODS_SELECTED, disabled = i.itemState & ODS_DISABLED,
          hover = GetPropW(i.hwndItem, L"ScreenshoterHover") != nullptr;
-    surface->Clear(color(dark ? 0x192832 : side ? sidebar : paper));
-    auto fill = disabled  ? 0xE2E8ED
-                : primary ? (down    ? 0x163D6B
-                             : hover ? 0x194E89
-                                     : accent)
-                          : (down    ? 0xD6E4ED
-                             : hover ? 0xEAF1F6
-                                     : white);
+    surface->Clear(color(side ? colors->sidebar : colors->paper));
+    auto fill = disabled  ? colors->disabled
+                : primary ? (down    ? colors->accentDown
+                             : hover ? colors->accentHover
+                                     : colors->accent)
+                          : (down    ? colors->down
+                             : hover ? colors->hover
+                                     : colors->field);
     box(0, 0, w, h, fill, 5);
     if (!primary)
-        border(0, 0, w, h, line, 5);
-    text(windowText(i.hwndItem), 3, 0, w - 6, h, 1, disabled ? muted : primary ? white : ink, true);
+        border(0, 0, w, h, colors->line, 5);
+    text(windowText(i.hwndItem), 3, 0, w - 6, h, 1,
+         disabled  ? colors->muted
+         : primary ? colors->onAccent
+                   : colors->ink,
+         true);
     if (i.itemState & ODS_FOCUS)
-        border(3, 3, w - 6, h - 6, primary ? white : accent, 3);
+        border(3, 3, w - 6, h - 6, primary ? colors->onAccent : colors->accent, 3);
     endDraw();
 }

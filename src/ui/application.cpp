@@ -518,6 +518,14 @@ struct Application {
             if (!client())
                 dashboard();
             break;
+        case ThemeSystem:
+        case ThemeLight:
+        case ThemeDark:
+            if (!client()) {
+                view.chooseTheme(action);
+                notes.setDarkTheme(view.darkTheme());
+            }
+            break;
         case SavedMenu:
             if (!client())
                 view.showMenu({-1, -1});
@@ -650,6 +658,7 @@ struct Application {
             return false;
         if (!client()) {
             view.reload();
+            notes.setDarkTheme(view.darkTheme());
             RECT area{};
             GetClientRect(window, &area);
             MoveWindow(video, 0, 0, area.right, area.bottom, FALSE);
@@ -692,22 +701,16 @@ struct Application {
             }
             break;
         case WM_CTLCOLORLISTBOX:
-            if (!client() && (HWND)l == view.list) {
-                SetBkColor((HDC)w, RGB(233, 239, 243));
-                SetDCBrushColor((HDC)w, RGB(233, 239, 243));
-                return (LRESULT)GetStockObject(DC_BRUSH);
-            }
-            break;
         case WM_CTLCOLOREDIT:
-            if (!client())
-                return (LRESULT)view.editColors((HDC)w);
-            break;
         case WM_CTLCOLORSTATIC:
-            if (!client()) {
-                SetTextColor((HDC)w, RGB(56, 81, 99));
-                SetBkColor((HDC)w, RGB(250, 251, 252));
-                SetDCBrushColor((HDC)w, RGB(250, 251, 252));
-                return (LRESULT)GetStockObject(DC_BRUSH);
+            if (!client())
+                return (LRESULT)view.controlColors((HDC)w, (HWND)l);
+            break;
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            if (!client() && guiReady) {
+                view.applyTheme();
+                notes.setDarkTheme(view.darkTheme());
             }
             break;
         case WM_CONTEXTMENU:

@@ -15,6 +15,7 @@ class ProjectionNotes {
     HWND open(HWND owner, POINT at);
     void followOwner();
     void setVisible(bool visible);
+    void setDarkTheme(bool dark);
     void setScreenSize(SIZE size);
     void synchronize(const std::function<void(std::string)> &send);
     bool dialogMessage(MSG &msg) const;
@@ -25,4 +26,5 @@ class ProjectionNotes {
     std::vector<unsigned> published;
     SIZE screen{};
     unsigned nextId = 0;
+    bool darkTheme = true;
 };
