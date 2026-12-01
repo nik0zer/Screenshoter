@@ -58,13 +58,14 @@ set(CONTROL_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/control.a")
 add_custom_command(OUTPUT "${CONTROL_ARCHIVE}" "${CMAKE_CURRENT_BINARY_DIR}/control.h"
     COMMAND "${CMAKE_COMMAND}" -E env GOOS=windows GOARCH=${GO_ARCH} CGO_ENABLED=1
         "CC=${CMAKE_C_COMPILER}" "${GO_EXECUTABLE}" build -trimpath -buildmode=c-archive -o "${CONTROL_ARCHIVE}" .
-    DEPENDS src/control/bridge.go src/control/session.go src/control/go.mod
+    DEPENDS src/control/bridge.go src/control/session.go src/control/devices.go src/control/discovery_windows.go
+            src/control/discovery_windows.c src/control/go.mod
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/control" VERBATIM)
 add_custom_target(control_archive DEPENDS "${CONTROL_ARCHIVE}" "${CMAKE_CURRENT_BINARY_DIR}/control.h")
-add_library(projection_ui STATIC src/ui/application.cpp src/ui/stop_button.cpp)
+add_library(projection_ui STATIC src/ui/application.cpp src/ui/stop_button.cpp src/ui/supervisor_view.cpp)
 add_dependencies(projection_ui control_archive)
 target_compile_definitions(projection_ui PRIVATE UNICODE _UNICODE NOMINMAX)
 target_include_directories(projection_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(projection_ui PUBLIC projection_media "${CONTROL_ARCHIVE}" ws2_32 bcrypt ntdll winmm shell32)
+target_link_libraries(projection_ui PUBLIC projection_media "${CONTROL_ARCHIVE}" ws2_32 bcrypt ntdll winmm shell32 dnsapi iphlpapi d2d1 dwrite comctl32)
 target_link_libraries(ScreenshoterClient PRIVATE projection_ui)
 target_link_libraries(ScreenshoterSupervisor PRIVATE projection_ui)

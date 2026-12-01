@@ -30,21 +30,24 @@ type event struct {
 	kind, value string
 }
 type session struct {
-	id       int
-	cancel   context.CancelFunc
-	conn     net.Conn
-	approved chan bool
-	out      chan string
-	ready    bool
+	id             int
+	cancel         context.CancelFunc
+	conn           net.Conn
+	approved       chan bool
+	out            chan string
+	expected, peer string
+	ready          bool
 }
 type endpoint struct {
-	mu       sync.Mutex
-	active   *session
-	next     int
-	dir      string
-	cert     tls.Certificate
-	listener net.Listener
-	events   chan event
+	mu              sync.Mutex
+	active, pending *session
+	devices         map[string]device
+	resolve         func(context.Context, string) string
+	next            int
+	dir             string
+	cert            tls.Certificate
+	listener        net.Listener
+	events          chan event
 }
 
 func atomicWrite(path string, data []byte) error {
@@ -89,13 +92,17 @@ func newEndpoint(dir string) (*endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Screenshoter Projection"},
+	hostname, _ := os.Hostname()
+	if !validName(hostname) {
+		hostname = "Screenshoter Projection"
+	}
+	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: hostname},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(2, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature}
 	cert, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
 	if err != nil {
 		return nil, err
 	}
-	return &endpoint{dir: dir, cert: tls.Certificate{Certificate: [][]byte{cert}, PrivateKey: key}, events: make(chan event, 64)}, nil
+	return &endpoint{dir: dir, resolve: resolveDevice, cert: tls.Certificate{Certificate: [][]byte{cert}, PrivateKey: key}, events: make(chan event, 64)}, nil
 }
 func (e *endpoint) listen(address string) error {
 	l, err := net.Listen("tcp4", address)
@@ -117,21 +124,42 @@ func (e *endpoint) listen(address string) error {
 	return nil
 }
 func (e *endpoint) begin(conn net.Conn, address string) bool {
+	return e.beginFor(conn, address, "") != 0
+}
+func (e *endpoint) beginFor(conn net.Conn, address, expected string) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.active != nil {
-		return false
+	if conn != nil && e.active != nil || conn == nil && e.pending != nil {
+		return 0
+	}
+	if conn == nil {
+		if err := e.loadBook(); err != nil {
+			return 0
+		}
+		if expected != "" {
+			d, ok := e.devices[expected]
+			if !ok {
+				return 0
+			}
+			if d.IP != "" {
+				address = net.JoinHostPort(d.IP, port)
+			}
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.next++
-	s := &session{id: e.next, cancel: cancel, conn: conn, approved: make(chan bool, 1), out: make(chan string, 256)}
-	e.active = s
+	s := &session{id: e.next, expected: expected, cancel: cancel, conn: conn, approved: make(chan bool, 1), out: make(chan string, 256)}
+	if conn == nil {
+		e.pending = s
+	} else {
+		e.active = s
+	}
 	go func() {
 		err := e.serve(ctx, s, conn, address)
 		e.mu.Lock()
-		cancel()
-		if s.conn != nil {
-			s.conn.Close()
+		s.stop()
+		if e.pending == s {
+			e.pending = nil
 		}
 		if e.active == s {
 			e.active = nil
@@ -143,51 +171,96 @@ func (e *endpoint) begin(conn net.Conn, address string) bool {
 		}
 		e.events <- event{s.id, "closed", detail}
 	}()
-	return true
+	return s.id
 }
-func (e *endpoint) serve(ctx context.Context, s *session, raw net.Conn, address string) error {
+func (e *endpoint) transport(ctx context.Context, s *session, raw net.Conn, address string) (*tls.Conn, string, string, error) {
 	server := raw != nil
 	if !server {
-		dialer := net.Dialer{Timeout: 6 * time.Second}
 		var err error
+		dialer := net.Dialer{Timeout: 3 * time.Second}
 		raw, err = dialer.DialContext(ctx, "tcp4", address)
 		if err != nil {
-			return err
+			return nil, "", "", err
 		}
 		e.mu.Lock()
 		s.conn = raw
 		e.mu.Unlock()
 	}
-	defer raw.Close()
 	if ctx.Err() != nil {
-		return ctx.Err()
+		raw.Close()
+		return nil, "", "", ctx.Err()
 	}
-	raw.SetDeadline(time.Now().Add(12 * time.Second))
+	raw.SetDeadline(time.Now().Add(6 * time.Second))
 	config := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{e.cert}, NextProtos: []string{"screenshoter/1"}}
 	var conn *tls.Conn
 	if server {
 		config.ClientAuth = tls.RequireAnyClientCert
 		conn = tls.Server(raw, config)
 	} else {
-		// Both endpoints verify the public key below, before exchanging commands.
+		// Identity is authenticated by the saved SPKI or the two-sided pairing code below.
 		config.InsecureSkipVerify = true
 		conn = tls.Client(raw, config)
 	}
 	if err := conn.HandshakeContext(ctx); err != nil {
-		return err
+		raw.Close()
+		return nil, "", "", err
 	}
 	state := conn.ConnectionState()
 	if len(state.PeerCertificates) != 1 || state.NegotiatedProtocol != "screenshoter/1" {
-		return errors.New("incompatible peer")
+		raw.Close()
+		return nil, "", "", errors.New("incompatible peer")
 	}
-	keyHash := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
-	key := hex.EncodeToString(keyHash[:])
+	cert := state.PeerCertificates[0]
+	hash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	key := hex.EncodeToString(hash[:])
+	if s.expected != "" && s.expected != key {
+		raw.Close()
+		return nil, "", "", errors.New("saved key mismatch")
+	}
+	return conn, key, cert.Subject.CommonName, nil
+}
+func (e *endpoint) serve(ctx context.Context, s *session, raw net.Conn, address string) error {
+	server := raw != nil
+	var conn *tls.Conn
+	var key, name string
+	var err error
+	if raw != nil || address != "" {
+		conn, key, name, err = e.transport(ctx, s, raw, address)
+	}
+	if conn == nil && s.expected != "" && ctx.Err() == nil {
+		if ip := e.resolve(ctx, s.expected); ip != "" {
+			conn, key, name, err = e.transport(ctx, s, nil, net.JoinHostPort(ip, port))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if conn == nil {
+		return errors.New("device not found")
+	}
+	defer conn.Close()
+	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	state := conn.ConnectionState()
 	path := filepath.Join(e.dir, "paired.key")
-	pin, err := os.ReadFile(path)
-	fresh := errors.Is(err, os.ErrNotExist)
-	if (!fresh && err != nil) || (!fresh && string(pin) != key) {
-		return errors.New("unknown peer key")
+	fresh := false
+	previous := ""
+	e.mu.Lock()
+	s.peer = key
+	if server {
+		pin, readErr := os.ReadFile(path)
+		fresh = errors.Is(readErr, os.ErrNotExist)
+		if !fresh && (readErr != nil || string(pin) != key) {
+			e.mu.Unlock()
+			return errors.New("unknown peer key")
+		}
+	} else {
+		_, known := e.devices[key]
+		fresh = !known
+		if old := e.atIP(host); old.Key != "" && old.Key != key {
+			previous = old.Name
+		}
 	}
+	e.mu.Unlock()
 	// If either side forgot the pairing, both people need to see the new code.
 	var flags [1]byte
 	if fresh {
@@ -202,14 +275,17 @@ func (e *endpoint) serve(ctx context.Context, s *session, raw net.Conn, address 
 	if flags[0] > 1 {
 		return errors.New("invalid pairing state")
 	}
-	raw.SetDeadline(time.Now().Add(65 * time.Second))
+	conn.SetDeadline(time.Now().Add(65 * time.Second))
 	if fresh || flags[0] == 1 {
 		code, err := state.ExportKeyingMaterial("Screenshoter pairing code", nil, 4)
 		if err != nil {
 			return err
 		}
-		host, _, _ := net.SplitHostPort(raw.RemoteAddr().String())
-		e.events <- event{s.id, "pair", fmt.Sprintf("%s  ·  %06d", host, binary.BigEndian.Uint32(code)%1000000)}
+		detail := fmt.Sprintf("%s  ·  %06d", host, binary.BigEndian.Uint32(code)%1000000)
+		if previous != "" {
+			detail += "\nРаньше по этому адресу подключался «" + previous + "». Проверьте код нового устройства."
+		}
+		e.events <- event{s.id, "pair", detail}
 		select {
 		case ok := <-s.approved:
 			if !ok {
@@ -228,23 +304,47 @@ func (e *endpoint) serve(ctx context.Context, s *session, raw net.Conn, address 
 	if _, err = io.ReadFull(conn, accepted[:]); err != nil || accepted[0] != 1 {
 		return errors.New("peer did not confirm pairing")
 	}
+	mac := ""
+	if !server {
+		mac = neighborMAC(host)
+	}
 	e.mu.Lock()
 	if ctx.Err() != nil {
 		e.mu.Unlock()
 		return ctx.Err()
 	}
-	if fresh {
+	if server && fresh {
 		err = atomicWrite(path, []byte(key))
 	}
+	if !server {
+		err = e.remember(key, host, name, mac)
+	}
+	var old *session
 	if err == nil {
 		s.ready = true
+		if !server {
+			old = e.active
+			e.active = s
+			e.pending = nil
+		}
 	}
 	e.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	host, _, _ := net.SplitHostPort(raw.RemoteAddr().String())
-	e.events <- event{s.id, "connected", host}
+	detail := host
+	if !server {
+		detail += " " + key
+		if previous != "" && !fresh && s.expected == "" {
+			detail += "\nРаньше по этому адресу подключался «" + previous + "». Ключ текущего устройства проверен."
+		}
+	}
+	e.events <- event{s.id, "connected", detail}
+	if old != nil {
+		e.mu.Lock()
+		old.stop()
+		e.mu.Unlock()
+	}
 	go func() {
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
@@ -259,7 +359,7 @@ func (e *endpoint) serve(ctx context.Context, s *session, raw net.Conn, address 
 			}
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := writeFrame(conn, message); err != nil {
-				raw.Close()
+				conn.Close()
 				return
 			}
 		}
@@ -328,6 +428,9 @@ func (e *endpoint) forget() error {
 func (e *endpoint) closeSession(id int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if s := e.pending; s != nil && (id == 0 || id == s.id) {
+		s.stop()
+	}
 	if s := e.active; s != nil && (id == 0 || id == s.id) {
 		s.stop()
 	}
@@ -335,7 +438,11 @@ func (e *endpoint) closeSession(id int) {
 func (e *endpoint) approve(id int, yes bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if s := e.active; s != nil && s.id == id {
+	s := e.active
+	if e.pending != nil && e.pending.id == id {
+		s = e.pending
+	}
+	if s != nil && s.id == id {
 		select {
 		case s.approved <- yes:
 		default:

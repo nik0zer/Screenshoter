@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 )
 
@@ -37,6 +38,14 @@ func ControlInit(server C.int) C.int {
 	if server != 0 && control.listen(address) != nil {
 		return 0
 	}
+	if server == 1 {
+		go control.advertise()
+	}
+	if server == 0 {
+		if err := control.loadBook(); err != nil {
+			return 0
+		}
+	}
 	return 1
 }
 
@@ -46,7 +55,35 @@ func ControlConnect(address *C.char) C.int {
 	if ip == nil || ip.To4() == nil {
 		return 0
 	}
-	if control.begin(nil, net.JoinHostPort(ip.String(), port)) {
+	return C.int(control.beginFor(nil, net.JoinHostPort(ip.String(), port), ""))
+}
+
+//export ControlSelectDevice
+func ControlSelectDevice(key *C.char) C.int {
+	k := C.GoString(key)
+	if !validKey(k) {
+		return 0
+	}
+	return C.int(control.beginFor(nil, "", k))
+}
+
+//export ControlDeviceList
+func ControlDeviceList() *C.char {
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	var b strings.Builder
+	for _, d := range sortedDevices(control.devices) {
+		b.WriteString(strings.Join([]string{d.Key, d.Name, d.IP, d.MAC}, "\t") + "\n")
+	}
+	return C.CString(b.String())
+}
+
+//export ControlReleaseText
+func ControlReleaseText(text *C.char) { C.free(unsafe.Pointer(text)) }
+
+//export ControlEditDevice
+func ControlEditDevice(key, name *C.char, remove C.int) C.int {
+	if control.editDevice(C.GoString(key), C.GoString(name), remove != 0) {
 		return 1
 	}
 	return 0
