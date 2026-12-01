@@ -33,7 +33,8 @@ enum Action {
     PairCode,
     ThemeSystem,
     ThemeLight,
-    ThemeDark
+    ThemeDark,
+    NoteAppearance
 };
 struct SavedDevice {
     std::wstring key, name, ip, mac;
@@ -82,7 +83,7 @@ class SupervisorView {
     void drawListRow(const DRAWITEMSTRUCT &item);
     std::wstring nameFor(const std::wstring &key) const;
     int px(int dip) const;
-    HWND quick{}, more{}, accept{}, decline{}, save{}, cancel{}, feedback{}, tooltip{};
+    HWND appearance{}, quick{}, more{}, accept{}, decline{}, save{}, cancel{}, feedback{}, tooltip{};
     std::vector<SavedDevice> devices;
     std::wstring editingKey, tip, notice;
     UINT dpi = 96;

@@ -92,6 +92,9 @@ struct Client::Mirror {
     HWND window{};
     RECT pos{};
     int width{}, height{};
+    int radiusFraction = -1, appliedRadius = -1, appliedAlpha = -1;
+    SIZE regionSize{};
+    unsigned alpha = opacity;
     unsigned nextWidth{}, nextHeight{}, expected{};
     std::vector<uint8_t> pixels;
     std::string incoming;
@@ -145,8 +148,7 @@ struct Client::Mirror {
                 WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
                 className, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, c.hInstance, this);
             DWORD affinity = 0;
-            if (!window || !SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA) ||
-                !SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) ||
+            if (!window || !SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) ||
                 !GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_EXCLUDEFROMCAPTURE) {
                 if (window)
                     DestroyWindow(window);
@@ -160,9 +162,29 @@ struct Client::Mirror {
         if (w <= 0 || h <= 0)
             return false;
         int x = MulDiv(pos.left, w, unit), y = MulDiv(pos.top, h, unit);
-        return SetWindowPos(window, raise ? HWND_TOPMOST : nullptr, r.left + x, r.top + y,
-                            std::max(1, MulDiv(pos.right, w, unit) - x),
-                            std::max(1, MulDiv(pos.bottom, h, unit) - y),
+        int width = std::max(1, MulDiv(pos.right, w, unit) - x);
+        int height = std::max(1, MulDiv(pos.bottom, h, unit) - y);
+        int radius = radiusFraction < 0 ? MulDiv(24, GetDpiForWindow(window), 96)
+                                        : MulDiv(radiusFraction, width, unit);
+        radius = std::clamp(radius, 0, std::min(width, height) / 2);
+        if (appliedAlpha != int(alpha)) {
+            if (!SetLayeredWindowAttributes(window, 0, BYTE(alpha), LWA_ALPHA))
+                return false;
+            appliedAlpha = int(alpha);
+        }
+        if (regionSize.cx != width || regionSize.cy != height || appliedRadius != radius) {
+            HRGN region = radius ? CreateRoundRectRgn(0, 0, width + 1, height + 1, 2 * radius, 2 * radius)
+                                 : CreateRectRgn(0, 0, width, height);
+            if (!region)
+                return false;
+            if (!SetWindowRgn(window, region, TRUE)) {
+                DeleteObject(region);
+                return false;
+            }
+            regionSize = {width, height};
+            appliedRadius = radius;
+        }
+        return SetWindowPos(window, raise ? HWND_TOPMOST : nullptr, r.left + x, r.top + y, width, height,
                             SWP_NOACTIVATE | SWP_SHOWWINDOW | (raise ? 0 : SWP_NOZORDER)) != FALSE;
     }
     bool finish() {
@@ -206,14 +228,21 @@ bool Client::receive(const std::string &message) {
     auto it = mirrors.find(id);
     if (cmd == "note-pos") {
         unsigned l, t, r, b;
-        if (!number(rest, l) || !number(rest, t) || !number(rest, r) || !number(rest, b) || !rest.empty() ||
-            l >= r || t >= b || r > unit || b > unit)
+        if (!number(rest, l) || !number(rest, t) || !number(rest, r) || !number(rest, b) || l >= r ||
+            t >= b || r > unit || b > unit)
+            return false;
+        unsigned alpha = opacity, radius = 0;
+        bool styled = !rest.empty();
+        if (styled && (!number(rest, alpha) || alpha < 51 || alpha > 255 || !number(rest, radius) ||
+                       radius > unit || !rest.empty()))
             return false;
         if (it == mirrors.end()) {
             if (mirrors.size() >= maxNotes)
                 return false;
             it = mirrors.emplace(id, std::make_unique<Mirror>()).first;
         }
+        it->second->alpha = alpha;
+        it->second->radiusFraction = styled ? int(radius) : -1;
         it->second->pos = {LONG(l), LONG(t), LONG(r), LONG(b)};
         return it->second->place();
     }

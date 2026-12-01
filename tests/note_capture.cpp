@@ -113,6 +113,18 @@ void run() {
     require(checkFrame(capture,1,region)==baseline,"every RGB pixel under and around the note must match");
     require(client.receive("note-pos 1 230000 220000 360000 350000"),"move and resize");
     require(checkFrame(capture,1,region)==baseline,"moving and resizing must leave every RGB pixel unchanged");
+    require(client.receive("note-pos 1 230000 220000 360000 350000 224 220000"), "apply client style");
+    HRGN shape = CreateRectRgn(0, 0, 0, 0);
+    RECT clientArea{};
+    GetClientRect(mirror, &clientArea);
+    BYTE alpha{};
+    require(GetWindowRgn(mirror, shape) != ERROR && !PtInRegion(shape, 0, 0) &&
+                PtInRegion(shape, clientArea.right / 2, clientArea.bottom / 2),
+            "rounded mirror contains center only at corners");
+    DeleteObject(shape);
+    require(GetLayeredWindowAttributes(mirror, nullptr, &alpha, nullptr) && alpha == 224, "client opacity");
+    require(checkFrame(capture, 1, region) == baseline, "rounded styled window remains excluded");
+    require(!client.receive("note-pos 1 1 2 3 4 256 0"), "reject out of range alpha");
     backdrop = RGB(20, 40, 230);
     InvalidateRect(bg, nullptr, FALSE);
     UpdateWindow(bg);

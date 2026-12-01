@@ -288,6 +288,16 @@ void run() {
                     "switching the editor theme must preserve the published strip");
     notes.synchronize([&](std::string) { ++editsSent; });
     require(editsSent == 0, "supervisor theme changes stay local");
+    auto picker = GetDlgItem(p, 404);
+    SendMessageW(picker, CB_SETCURSEL, 1, 0);
+    SendMessageW(p, WM_COMMAND, MAKEWPARAM(404, CBN_SELCHANGE), reinterpret_cast<LPARAM>(picker));
+    auto chalk = capture(p);
+    auto sample = size_t(origin + 4) * chalk.width + 8;
+    require((chalk.pixels[sample] & 0xffffff) == 0xf4f3ef &&
+                chalk.pixels[sample] != lightPanel.pixels[sample],
+            "light preset repaints the published background");
+    GetWindowTextW(e, text, 64);
+    require(std::wstring(text) == L"private draft", "preset keeps draft");
     notes.clear();
     DestroyWindow(owner);
 }

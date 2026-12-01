@@ -185,6 +185,52 @@ def scenario(path, env, capture_png=True):
         assert mirrors() == [mirror]
         message(ui.GetDlgItem(other_note, 402), 0xF5)
         wait(lambda: len(mirrors()) == 2, "independent second client history")
+        # Edit a copy of the light preset while the stream and both note windows are live.
+        def select_option(parent, control_id, index):
+            control = ui.GetDlgItem(parent, control_id)
+            message(control, 0x14E, index)
+            message(parent, 0x111, control_id | (1 << 16), control)
+        def opacity(h):
+            alpha = c.c_ubyte()
+            assert ui.GetLayeredWindowAttributes(w.HWND(h), None, c.byref(alpha), None)
+            return alpha.value
+        choice = ui.GetDlgItem(note, 404)
+        select_option(note, 404, 3)  # Оформление…
+        settings = wait(lambda: windows(viewer.pid, "#32770"), "preset editor")[0]
+        select_option(settings, 721, 1)
+        select_option(settings, 755, 2)  # Independent client colors
+        ui.PostMessageW(ui.GetDlgItem(settings, 723), 0xF5, 0, 0)
+        color = wait(lambda: next((h for h in windows(viewer.pid, "#32770")
+                                   if h != settings and ui.GetDlgItem(h, 706)), None), "Windows color picker")
+        for field, component in ((706, "30"), (707, "68"), (708, "90")):
+            number = c.create_unicode_buffer(component)
+            message(ui.GetDlgItem(color, field), 12, 0, c.addressof(number))
+        message(ui.GetDlgItem(color, 1), 0xF5)
+        custom = c.create_unicode_buffer("Лунный свет")
+        message(ui.GetDlgItem(settings, 722), 12, 0, c.addressof(custom))
+        for control_id, pos in ((730, 80), (731, 90), (732, 39), (733, 13), (734, 21)):
+            track = ui.GetDlgItem(settings, control_id)
+            message(track, 0x405, 1, pos)  # TBM_SETPOS
+            message(settings, 0x114, 0, track)
+        message(ui.GetDlgItem(settings, 751), 0xF5)
+        message(ui.GetDlgItem(settings, 753), 0xF5)
+        assert message(choice, 0x146) == 5, "new preset was not added to open notes"
+        preset_file = book.with_name("note-presets.ini")
+        packed = next(line for line in preset_file.read_text(encoding="utf-8").splitlines() if line.startswith("Values="))
+        fields = [int(value) for value in packed.removeprefix("Values=").strip(";").split(";")]
+        assert fields[0] == 0xF4F3EF and fields[10] == 0x1E445A, "independent client palette"
+        select_option(settings, 721, 2)
+        second_name = c.create_unicode_buffer("Вечер")
+        message(ui.GetDlgItem(settings, 722), 12, 0, c.addressof(second_name))
+        message(ui.GetDlgItem(settings, 753), 0xF5)
+        assert message(choice, 0x146) == 6, "saving a second preset replaced the first"
+        message(settings, 0x10)
+        before = bounds(mirror)
+        select_option(note, 404, 3)
+        wait(lambda: opacity(mirror) == 230 and bounds(mirror) != before, "live client appearance")
+        assert opacity(note) == 204 and opacity(other_note) != 204
+        assert text(draft) == value.value and ui.IsWindowVisible(stop)
+        assert message(ui.GetDlgItem(other_note, 404), 0x147) == 0
         message(vw, 0x111, 118)  # devices dashboard while streaming
         assert not any(ui.IsWindowVisible(h) for h in notes)
         wait(lambda: not mirrors(), "client mirrors hidden on devices page")
@@ -238,6 +284,13 @@ def scenario(path, env, capture_png=True):
         vw = wait(lambda: windows(viewer.pid, "ScreenshoterSupervisor"), "viewer restart")[0]
         wait(lambda: ui.IsWindowVisible(ui.GetDlgItem(vw, 126)), "theme options after restart")
         assert checked_theme() == [126], "explicit theme was lost after restart"
+        message(ui.GetDlgItem(vw, 127), 0xF5)
+        settings = wait(lambda: windows(viewer.pid, "#32770"), "restored preset editor")[0]
+        assert text(ui.GetDlgItem(settings, 722)) == custom.value
+        assert message(ui.GetDlgItem(settings, 721), 0x146) == 5
+        assert message(ui.GetDlgItem(settings, 731), 0x400) == 90  # TBM_GETPOS
+        message(settings, 0x10)
+        print("PASS: saved custom default, restored settings, switched one live note on both screens")
         print("PASS: theme controls, live change during projection and persisted preference")
         print("PASS: paired, renamed, preserved session on failed switch, projected, dragged and double-clicked Stop, restarted by hotkey, reconnected by saved key and forgot the device")
     except Exception:

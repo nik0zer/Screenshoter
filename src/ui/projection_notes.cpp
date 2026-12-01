@@ -16,9 +16,7 @@
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr wchar_t ClassName[] = L"ScreenshoterProjectionNotes";
-enum { Draft = 401, Add, Close };
-constexpr unsigned background = 0x202226, bubble = 0x36393F, paper = 0xF5F5F3;
-constexpr float top = 48, radius = 16;
+enum { Draft = 401, Add, Close, PresetChoice };
 struct Entry {
     std::wstring text;
     ComPtr<IDWriteTextLayout> layout;
@@ -36,7 +34,12 @@ int scale(int value, UINT dpi) {
 LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 struct Panel {
     const SupervisorColors *chrome = &darkColors;
-    HWND h{}, owner{}, edit{}, send{}, close{};
+    HWND h{}, owner{}, edit{}, send{}, close{}, choice{};
+    NotePresets *library{};
+    NotePreset preset;
+    int presetIndex{}, sentAlpha = -1, sentRadius = -1;
+    float top = 48;
+    bool supervisorDark = true;
     std::vector<HWND> *siblings{};
     SIZE screen{};
     unsigned id{};
@@ -116,8 +119,10 @@ struct Panel {
             return false;
         edit = child(MSFTEDIT_CLASS, L"", Draft, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL);
         send = child(L"BUTTON", L"Отправить", Add, BS_OWNERDRAW);
+        choice = child(L"COMBOBOX", L"Пресет заметки", PresetChoice,
+                       CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED | WS_VSCROLL);
         close = child(L"BUTTON", L"Закрыть", Close, BS_OWNERDRAW);
-        if (!edit || !send || !close ||
+        if (!edit || !send || !close || !choice ||
             !SetWindowSubclass(edit, editProc, 1, reinterpret_cast<DWORD_PTR>(this)))
             return false;
         SendMessageW(edit, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTILEVELUNDO, 0);
@@ -128,7 +133,8 @@ struct Panel {
         SetGestureConfig(h, 0, 1, &pan, sizeof(pan));
         SetGestureConfig(edit, 0, 1, &pan, sizeof(pan));
         setFont();
-        return SetLayeredWindowAttributes(h, 0, noteMirror::opacity, LWA_ALPHA) != FALSE;
+        return SetLayeredWindowAttributes(h, 0, BYTE(MulDiv(preset.viewerOpacity, 255, 100)), LWA_ALPHA) !=
+               FALSE;
     }
     void setFont() {
         dpi = GetDpiForWindow(h);
@@ -141,6 +147,9 @@ struct Panel {
         if (font)
             DeleteObject(font);
         font = next;
+        SendMessageW(choice, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        SendMessageW(choice, CB_SETITEMHEIGHT, 0, px(23));
+        SendMessageW(choice, CB_SETITEMHEIGHT, WPARAM(-1), px(21));
         updateEditorColors();
     }
     void updateEditorColors() {
@@ -152,12 +161,33 @@ struct Panel {
         SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&format));
     }
     void setDarkTheme(bool dark) {
-        const auto *next = dark ? &darkColors : &lightColors;
+        supervisorDark = dark;
+        const auto *next = (preset.frame == 2 || (!preset.frame && dark)) ? &darkColors : &lightColors;
         if (next != chrome) {
             chrome = next;
             updateEditorColors();
             RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
+    }
+    void populateChoices() {
+        SendMessageW(choice, CB_RESETCONTENT, 0, 0);
+        for (const auto &p : library->all())
+            SendMessageW(choice, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.name.c_str()));
+        SendMessageW(choice, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Оформление…"));
+        SendMessageW(choice, CB_SETCURSEL, presetIndex, 0);
+    }
+    void usePreset(int index) {
+        presetIndex = index;
+        preset = library->all().at(index);
+        SendMessageW(choice, CB_SETCURSEL, index, 0);
+        setDarkTheme(supervisorDark);
+        SetLayeredWindowAttributes(h, 0, BYTE(MulDiv(preset.viewerOpacity, 255, 100)), LWA_ALPHA);
+        image.clear();
+        offset = 0;
+        dirty = true;
+        retryAt = 0;
+        layout();
+        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
     void measure(Entry &e) {
         float maxWidth = std::max(8.f, width - 86.f);
@@ -182,13 +212,17 @@ struct Panel {
         width = dip(r.right);
         height = dip(r.bottom);
         dirty |= oldWidth != width || oldHeight != height;
-        const float inputHeight = std::clamp((height - 78) / 6, 56.f, 100.f);
+        top = preset.headerHeight(height);
+        const float inputHeight = preset.inputHeight(height);
         composerY = height - 14 - inputHeight;
         auto place = [&](HWND c, float l, float t, float w, float ht) {
             SetWindowPos(c, nullptr, px(l), px(t), std::max(1, px(w)), std::max(1, px(ht)),
                          SWP_NOACTIVATE | SWP_NOZORDER);
         };
-        place(close, width - 44, 8, 30, 30);
+        const float headerY = (top - 32) / 2;
+        float choiceWidth = std::clamp(width - 150.f, 85.f, 152.f);
+        place(choice, width - 52 - choiceWidth, headerY + 1, choiceWidth, 236);
+        place(close, width - 44, headerY, 30, 30);
         place(edit, 27, composerY + 8, width - 99, inputHeight - 16);
         place(send, width - 54, composerY + (inputHeight - 32) / 2, 32, 32);
         if (width != oldWidth) {
@@ -197,8 +231,9 @@ struct Panel {
                 measure(entry);
         }
         scroll = atEnd ? limit() : std::min(scroll, limit());
-        const int round = 2 * px(radius);
-        HRGN region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, round, round);
+        const int round = 2 * px(preset.radius);
+        HRGN region = round ? CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, round, round)
+                            : CreateRectRgn(0, 0, r.right, r.bottom);
         if (region && !SetWindowRgn(h, region, TRUE))
             DeleteObject(region);
         redraw();
@@ -289,32 +324,35 @@ struct Panel {
         if (!begin(dc, r))
             return;
         target->Clear(D2D1::ColorF(chrome->paper));
-        round(.5f, .5f, width - .5f, height - .5f, radius, chrome->fieldBorder, true);
-        round(18, 16, 32, 31, 2, chrome->muted, true);
-        line(21, 21, 29, 21, 1, chrome->muted);
-        line(21, 25, 27, 25, 1, chrome->muted);
-        label(L"Заметки", title.Get(), D2D1::RectF(42, 12, width - 50, 38), chrome->ink);
-        line(15, 44, width - 15, 44, 1, chrome->line);
-        // Keep the published strip an exact preview of the client's translucent note.
+        round(.5f, .5f, width - .5f, height - .5f, preset.radius, chrome->fieldBorder, true);
+        const float dy = (top - 48) / 2;
+        round(18, 16 + dy, 32, 31 + dy, 2, chrome->muted, true);
+        line(21, 21 + dy, 29, 21 + dy, 1, chrome->muted);
+        line(21, 25 + dy, 27, 25 + dy, 1, chrome->muted);
+        label(L"Заметки", title.Get(),
+              D2D1::RectF(42, 12 + dy, width - 56 - std::clamp(width - 150.f, 85.f, 152.f), 38 + dy),
+              chrome->ink);
+        line(15, top - 4, width - 15, top - 4, 1, chrome->line);
+        // Snap the history strip to the same pixel bounds used for the client raster.
         const auto strip = D2D1::RectF(0, dip(px(top)), width, dip(px(top + viewport())));
         target->PushAxisAlignedClip(strip, D2D1_ANTIALIAS_MODE_ALIASED);
-        color(background);
+        color(preset.colors.background);
         target->FillRectangle(strip, brush.Get());
-        round(.5f, .5f, width - .5f, height - .5f, radius, 0x64666A, true);
-        drawHistory();
+        round(.5f, .5f, width - .5f, height - .5f, preset.radius, preset.colors.bubble, true);
+        drawHistory(preset.colors);
         target->PopAxisAlignedClip();
         round(13, composerY, width - 13, height - 13, 13, chrome->field);
         round(13.5f, composerY + .5f, width - 13.5f, height - 13.5f, 13,
               GetFocus() == edit ? chrome->accent : chrome->fieldBorder, true);
         end();
     }
-    void drawHistory() {
+    void drawHistory(const NoteColors &colors) {
         target->PushAxisAlignedClip(D2D1::RectF(13, top, width - 7, top + viewport()),
                                     D2D1_ANTIALIAS_MODE_ALIASED);
         if (entries.empty()) {
             body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             label(L"Здесь появятся ваши заметки", body.Get(),
-                  D2D1::RectF(17, top + viewport() / 2 - 11, width - 17, top + viewport()), 0xA6AAB0);
+                  D2D1::RectF(17, top + viewport() / 2 - 11, width - 17, top + viewport()), colors.text);
             body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         auto first = std::lower_bound(entries.begin(), entries.end(), scroll,
@@ -323,12 +361,12 @@ struct Panel {
             if (!it->layout)
                 continue;
             const float right = width - 24, l = right - it->width, t = top + it->y - scroll;
-            round(l, t, right, t + it->height, 10, bubble);
-            color(paper);
+            round(l, t, right, t + it->height, 10, colors.bubble);
+            color(colors.text);
             target->DrawTextLayout(D2D1::Point2F(l + 12, t + 8), it->layout.Get(), brush.Get());
         }
         if (limit() > 0)
-            round(width - 14, thumbY(), width - 10, thumbY() + thumbHeight(), 2, 0x969BA2);
+            round(width - 14, thumbY(), width - 10, thumbY() + thumbHeight(), 2, colors.text);
         target->PopAxisAlignedClip();
     }
     RECT historyRect() const {
@@ -358,11 +396,12 @@ struct Panel {
         if (bitmap) {
             auto old = SelectObject(dc, bitmap);
             if (begin(dc, {0, 0, w, ht})) {
-                target->Clear(D2D1::ColorF(background));
+                const auto &colors=preset.publishedColors();
+                target->Clear(D2D1::ColorF(colors.background));
                 target->SetTransform(D2D1::Matrix3x2F::Translation(0, -dip(px(top))) *
                                      D2D1::Matrix3x2F::Scale(rasterScale, rasterScale));
-                round(.5f, .5f, width - .5f, height - .5f, radius, 0x64666A, true);
-                drawHistory();
+                round(.5f, .5f, width - .5f, height - .5f, preset.radius, colors.bubble, true);
+                drawHistory(colors);
                 target->SetTransform(D2D1::Matrix3x2F::Identity());
                 if (SUCCEEDED(target->EndDraw())) {
                     GdiFlush();
@@ -386,6 +425,20 @@ struct Panel {
             return;
         const float w = dip(i.rcItem.right - i.rcItem.left), ht = dip(i.rcItem.bottom - i.rcItem.top),
                     mx = w / 2, my = ht / 2;
+        if (i.CtlID == PresetChoice) {
+            const bool sel = i.itemState & ODS_SELECTED;
+            target->Clear(D2D1::ColorF(sel ? chrome->selection : chrome->field));
+            if (library && i.itemID < library->all().size()) {
+                const auto &p = library->all()[i.itemID];
+                round(7, my - 4, 15, my + 4, 4, p.colors.background);
+                round(7, my - 4, 15, my + 4, 4, chrome->fieldBorder, true);
+                label(p.name.c_str(), body.Get(), D2D1::RectF(21, std::max(0.f, my - 10), w - 2, ht),
+                      chrome->ink);
+            } else if (library)
+                label(L"Оформление…", body.Get(), D2D1::RectF(6, std::max(0.f, my - 10), w, ht), chrome->ink);
+            end();
+            return;
+        }
         const bool add = i.CtlID == Add, pushed = i.itemState & ODS_SELECTED,
                    focused = i.itemState & ODS_FOCUS;
         target->Clear(D2D1::ColorF(add ? chrome->field : chrome->paper));
@@ -622,6 +675,13 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_MEASUREITEM: {
+        auto item = reinterpret_cast<MEASUREITEMSTRUCT *>(l);
+        if (item->CtlID != PresetChoice)
+            break;
+        item->itemHeight = p->px(23);
+        return TRUE;
+    }
     case WM_DRAWITEM:
         p->drawAction(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
         return TRUE;
@@ -633,6 +693,16 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     case WM_COMMAND:
+        if (LOWORD(w) == PresetChoice && HIWORD(w) == CBN_SELCHANGE && p->library) {
+            int n = int(SendMessageW(p->choice, CB_GETCURSEL, 0, 0));
+            if (n >= 0 && size_t(n) < p->library->all().size()) {
+                p->usePreset(n);
+            } else {
+                SendMessageW(p->choice, CB_SETCURSEL, p->presetIndex, 0);
+                PostMessageW(p->owner, EditNotePreset, p->presetIndex, 0);
+            }
+            return 0;
+        }
         if (LOWORD(w) == Draft && HIWORD(w) == EN_CHANGE)
             p->changed();
         if (LOWORD(w) == Add && HIWORD(w) == BN_CLICKED)
@@ -715,7 +785,11 @@ HWND ProjectionNotes::open(HWND owner, POINT at) {
         return nullptr;
     windows.push_back(window);
     auto &p = *reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    p.setDarkTheme(darkTheme);
+    p.library = &presets;
+    p.supervisorDark = darkTheme;
+    p.presetIndex = presets.preferred();
+    p.populateChoices();
+    p.usePreset(p.presetIndex);
     p.id = ++nextId;
     p.screen = screen;
     const auto d = GetDpiForWindow(owner);
@@ -728,7 +802,26 @@ HWND ProjectionNotes::open(HWND owner, POINT at) {
     SetFocus(p.edit);
     return window;
 }
+void ProjectionNotes::showSettings(HWND owner, int index) {
+    if (!settings)
+        settings = OpenNoteSettings(owner, presets, darkTheme,
+                                    index >= 0 && size_t(index) < presets.all().size() ? index
+                                                                                       : presets.preferred());
+    if (settings) {
+        ShowWindow(settings, SW_SHOWNORMAL);
+        SetForegroundWindow(settings);
+    }
+}
+void ProjectionNotes::refreshPresets(int changed) {
+    for (auto window : windows) {
+        auto *p = reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        p->populateChoices();
+        if (p->presetIndex == changed)
+            p->usePreset(changed);
+    }
+}
 void ProjectionNotes::setDarkTheme(bool dark) {
+    SetNoteSettingsTheme(settings, dark);
     darkTheme = dark;
     for (HWND window : windows)
         reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->setDarkTheme(dark);
@@ -746,7 +839,7 @@ void ProjectionNotes::setScreenSize(SIZE size) {
         reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->screen = size;
     followOwner();
 }
-void ProjectionNotes::synchronize(const std::function<void(std::string)> &send) {
+void ProjectionNotes::synchronize(const std::function<void(std::string)> &send, bool styledPeer) {
     std::vector<Panel *> active;
     std::vector<unsigned> ids;
     for (HWND window : windows) {
@@ -787,9 +880,16 @@ void ProjectionNotes::synchronize(const std::function<void(std::string)> &send) 
         if (IsRectEmpty(&pos))
             continue;
         auto id = std::to_string(p->id);
-        if (fresh || !EqualRect(&p->sent, &pos)) {
+        int alpha = MulDiv(p->preset.clientOpacity, 255, 100);
+        int radius = std::clamp(MulDiv(p->px(p->preset.radius), noteMirror::unit, body.right - body.left), 0,
+                                noteMirror::unit);
+        if (fresh || !EqualRect(&p->sent, &pos) ||
+            (styledPeer && (p->sentAlpha != alpha || p->sentRadius != radius))) {
+            std::string style = styledPeer ? " " + std::to_string(alpha) + " " + std::to_string(radius) : "";
+            p->sentAlpha = alpha;
+            p->sentRadius = radius;
             send("note-pos " + id + " " + std::to_string(pos.left) + " " + std::to_string(pos.top) + " " +
-                 std::to_string(pos.right) + " " + std::to_string(pos.bottom));
+                 std::to_string(pos.right) + " " + std::to_string(pos.bottom) + style);
             p->sent = pos;
             if (fresh)
                 published.push_back(p->id);
@@ -827,6 +927,8 @@ void ProjectionNotes::setVisible(bool visible) {
     }
 }
 bool ProjectionNotes::dialogMessage(MSG &msg) const {
+    if (settings && (msg.hwnd == settings || IsChild(settings, msg.hwnd)))
+        return IsDialogMessageW(settings, &msg);
     if (windows.empty() || !msg.hwnd)
         return false;
     HWND panel = GetAncestor(msg.hwnd, GA_ROOT);

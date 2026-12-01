@@ -28,7 +28,7 @@ struct Application {
     SupervisorView view;
     ProjectionNotes notes;
     noteMirror::Client mirrors;
-    bool notePeer = false;
+    bool notePeer = false, styledNotes = false;
     ULONGLONG nextNoteSync = 0;
     int candidate = 0;
     HWND window{}, address{}, connect{}, disconnect{}, start{}, video{}, stop{};
@@ -103,6 +103,7 @@ struct Application {
         notes.clear();
         mirrors.clear();
         notePeer = false;
+        styledNotes = false;
         nextNoteSync = 0;
         run = 0;
         busy = false;
@@ -178,9 +179,11 @@ struct Application {
     void announceNoteScreen() {
         RECT r = noteMirror::monitorRect();
         int width = synthetic ? 320 : r.right - r.left, height = synthetic ? 180 : r.bottom - r.top;
-        if (width > 0 && height > 0)
+        if (width > 0 && height > 0) {
+            send("state " + std::to_string(run) + " note-styles-v1");
             send("state " + std::to_string(run) + " notes-v1 " + std::to_string(width) + " " +
                  std::to_string(height));
+        }
     }
     void message(std::string text) {
         std::string type = word(text);
@@ -225,6 +228,10 @@ struct Application {
             return;
         }
         if (type == "state" && run && !stopping) {
+            if (!client() && text == "note-styles-v1") {
+                styledNotes = true;
+                return;
+            }
             if (!client() && text.rfind("notes-v1 ", 0) == 0) {
                 text.erase(0, 9);
                 auto w = word(text);
@@ -438,7 +445,8 @@ struct Application {
             if (!client() && notePeer && !stopping && GetTickCount64() >= nextNoteSync) {
                 nextNoteSync = GetTickCount64() + 30;
                 notes.synchronize(
-                    [this](std::string value) { send("state " + std::to_string(run) + " " + value); });
+                    [this](std::string value) { send("state " + std::to_string(run) + " " + value); },
+                    styledNotes);
             }
         }
         if (startedAt && GetTickCount64() - startedAt > 20000) {
@@ -517,6 +525,10 @@ struct Application {
         case DevicesPage:
             if (!client())
                 dashboard();
+            break;
+        case NoteAppearance:
+            if (!client())
+                notes.showSettings(window);
             break;
         case ThemeSystem:
         case ThemeLight:
@@ -657,6 +669,7 @@ struct Application {
         if (!ControlInit(client() ? (synthetic ? 2 : 1) : 0))
             return false;
         if (!client()) {
+            notes.loadPresets();
             view.reload();
             notes.setDarkTheme(view.darkTheme());
             RECT area{};
@@ -713,6 +726,18 @@ struct Application {
                 notes.setDarkTheme(view.darkTheme());
             }
             break;
+        case EditNotePreset:
+            if (!client())
+                notes.showSettings(window, int(w));
+            return 0;
+        case PresetSaved:
+            if (!client())
+                notes.refreshPresets(int(w));
+            return 0;
+        case SettingsClosed:
+            if (!client())
+                notes.settingsClosed(reinterpret_cast<HWND>(l));
+            return 0;
         case WM_CONTEXTMENU:
             if (!client() && (HWND)w == view.list) {
                 view.showMenu({GET_X_LPARAM(l), GET_Y_LPARAM(l)});

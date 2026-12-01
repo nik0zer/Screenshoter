@@ -172,6 +172,7 @@ bool SupervisorView::create(HWND p) {
     code = child(L"STATIC", L"", PairCode, SS_OWNERDRAW);
     feedback = child(L"STATIC", L"", 0, SS_LEFT | SS_NOPREFIX);
     stop = CreateStopButton(p, Stop);
+    appearance = button(L"Оформление заметок", NoteAppearance);
     devicesPage = button(L"Устройства", DevicesPage);
     tooltip =
         CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0,
@@ -241,12 +242,13 @@ void SupervisorView::layout() {
     left = rail + pad;
     content = width - left - pad;
     form = std::clamp(height / 2 - 36, 202, 248);
-    place(list, 10, 106, rail - 20, height - 260);
-    place(quick, 18, height - 56, rail - 86, 35);
-    place(more, rail - 60, height - 56, 42, 35);
-    place(alias, 18, height - 104, rail - 36, 32);
-    place(save, 18, height - 56, rail - 116, 35);
-    place(cancel, rail - 90, height - 56, 72, 35);
+    place(list, 10, 106, rail - 20, height - 302);
+    place(quick, 18, height - 98, rail - 86, 35);
+    place(more, rail - 60, height - 98, 42, 35);
+    place(alias, 18, height - 146, rail - 36, 32);
+    place(save, 18, height - 98, rail - 116, 35);
+    place(cancel, rail - 90, height - 98, 72, 35);
+    place(appearance, 18, height - 50, rail - 36, 34);
     place(start, left, form - 63, 138, 38);
     place(disconnect, left + 150, form - 63, 128, 38);
     int connectWidth = width < 820 ? 132 : 152;
@@ -278,6 +280,7 @@ void SupervisorView::refresh() {
     show(more, home && !devices.empty() && !editing);
     for (HWND h : {alias, save, cancel})
         show(h, home && editing);
+    show(appearance, home);
     show(devicesPage, inVideo);
     for (HWND h : themeButtons)
         show(h, home);
@@ -509,7 +512,7 @@ void SupervisorView::paint(HDC dc) {
         text(L"Здесь появятся ноутбуки", 21, 194, rail - 34, 20, 0, colors->muted);
         text(L"после первого сопряжения.", 21, 213, rail - 34, 20, 0, colors->muted);
     } else {
-        int bottom = height - 146;
+        int bottom = height - 188;
         box(18, bottom, rail - 36, 1, colors->line);
         auto d = selected();
         if (editingKey.empty()) {
@@ -620,8 +623,8 @@ void SupervisorView::drawItem(const DRAWITEMSTRUCT &i) {
         return;
     }
     bool primary = i.CtlID == Start || i.CtlID == AcceptCode || (i.CtlID == Connect && !linked);
-    bool side =
-        i.CtlID == SelectSaved || i.CtlID == SavedMenu || i.CtlID == CancelRename || i.CtlID == SaveName;
+    bool side = i.CtlID == NoteAppearance || i.CtlID == SelectSaved || i.CtlID == SavedMenu ||
+                i.CtlID == CancelRename || i.CtlID == SaveName;
     bool down = i.itemState & ODS_SELECTED, disabled = i.itemState & ODS_DISABLED,
          hover = GetPropW(i.hwndItem, L"ScreenshoterHover") != nullptr;
     surface->Clear(color(side ? colors->sidebar : colors->paper));

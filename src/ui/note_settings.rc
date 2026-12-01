@@ -1,0 +1,44 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+#include "note_settings_ids.h"
+
+IDD_NOTE_SETTINGS DIALOGEX 0, 0, 402, 295
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_CONTROLPARENT
+CAPTION "Оформление заметок"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Пресет", -1, 12, 9, 174, 11
+    COMBOBOX ID_PRESETS, 12, 22, 185, 140, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Короткое имя", -1, 210, 9, 180, 11
+    EDITTEXT ID_PRESET_NAME, 210, 22, 180, 15, ES_AUTOHSCROLL
+    LTEXT "Цвета", -1, 12, 47, 42, 12
+    COMBOBOX ID_COLOR_TARGET, 60, 44, 134, 70, CBS_DROPDOWNLIST | WS_TABSTOP
+    CONTROL "Фон", ID_BG_COLOR, "Button", BS_OWNERDRAW | WS_TABSTOP, 12, 62, 54, 17
+    CONTROL "Плашка", ID_BUBBLE_COLOR, "Button", BS_OWNERDRAW | WS_TABSTOP, 70, 62, 66, 17
+    CONTROL "Текст", ID_TEXT_COLOR, "Button", BS_OWNERDRAW | WS_TABSTOP, 140, 62, 54, 17
+    LTEXT "Оформление редактора", -1, 12, 88, 182, 11
+    COMBOBOX ID_FRAME, 12, 101, 182, 65, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT "Непрозрачность у супервайзера", -1, 12, 126, 158, 10
+    RTEXT "", ID_VALUE_FIRST, 164, 126, 30, 10
+    CONTROL "", ID_VIEW_ALPHA, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP, 10, 138, 187, 13
+    LTEXT "Непрозрачность у клиента", -1, 12, 154, 153, 10
+    RTEXT "", 741, 164, 154, 30, 10
+    CONTROL "", ID_CLIENT_ALPHA, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP, 10, 166, 187, 13
+    LTEXT "Скругление", -1, 12, 182, 145, 10
+    RTEXT "", 742, 154, 182, 40, 10
+    CONTROL "", ID_RADIUS, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP, 10, 194, 187, 13
+    LTEXT "Высота заголовка", -1, 12, 210, 143, 10
+    RTEXT "", 743, 158, 210, 36, 10
+    CONTROL "", ID_HEADER, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP, 10, 222, 187, 13
+    LTEXT "Высота поля ввода", -1, 12, 238, 143, 10
+    RTEXT "", 744, 158, 238, 36, 10
+    CONTROL "", ID_INPUT, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP, 10, 250, 187, 13
+    CONTROL "", ID_PREVIEW, "Static", SS_OWNERDRAW, 210, 48, 180, 160
+    AUTOCHECKBOX "Для новых заметок", ID_DEFAULT_NOTE, 211, 217, 179, 14
+    LTEXT "", ID_RESULT_NOTE, 210, 237, 180, 26
+    CONTROL "Сохранить копию", ID_COPY_NOTE, "Button", BS_OWNERDRAW | WS_TABSTOP, 12, 269, 91, 18
+    CONTROL "Сохранить", ID_SAVE_NOTE, "Button", BS_OWNERDRAW | WS_TABSTOP, 234, 269, 77, 18
+    CONTROL "Закрыть", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 316, 269, 74, 18
+END
