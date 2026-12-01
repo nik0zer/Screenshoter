@@ -16,6 +16,7 @@ bool hasElement(const char *name) {
     return true;
 }
 void detachAudio(GstElement *pipeline, GstElement *source) {
+    gst_element_set_locked_state(source, TRUE);
     gst_element_set_state(source, GST_STATE_NULL);
     auto *out = gst_element_get_static_pad(source, "src");
     auto *in = out ? gst_pad_get_peer(out) : nullptr;
@@ -31,6 +32,13 @@ void detachAudio(GstElement *pipeline, GstElement *source) {
     if (out)
         gst_object_unref(out);
     gst_bin_remove(GST_BIN(pipeline), source);
+}
+GQuark audioDeviceTag() {
+    static GQuark key = g_quark_from_static_string("projection-audio-input");
+    return key;
+}
+void tagAudioElement(const GValue *element, gpointer tag) {
+    g_object_set_qdata(G_OBJECT(g_value_get_object(element)), audioDeviceTag(), tag);
 }
 void adjustBitrate(GstPromise *promise, gpointer userData) {
     auto *encoder = GST_ELEMENT(userData);
@@ -222,26 +230,77 @@ GstElement *createProjectionAudioInput(bool loopback, GError **error) {
             "audio/x-raw,rate=48000,channels=2 ! volume volume=0.65";
     return gst_parse_bin_from_description(desc.c_str(), TRUE, error);
 }
-void Projection::addAudioInput(bool loopback) {
+void Projection::openAudioInput(AudioInput &source) {
     GError *e = nullptr;
-    auto *input = createProjectionAudioInput(loopback, &e);
-    const char *name = loopback ? "system-audio" : "microphone";
+    auto *input = createProjectionAudioInput(source.device == AudioDeviceChanges::playback, &e);
     if (e || !input) {
-        post(peer, "warning", std::string(name) + " unavailable");
         if (input)
             gst_object_unref(input);
         if (e)
             g_error_free(e);
+        audioInputFailed(source);
         return;
     }
-    gst_object_set_name(GST_OBJECT(input), name);
-    gst_bin_add(GST_BIN(pipeline), input);
+    gst_object_set_name(GST_OBJECT(input), source.name);
+    auto tag = GUINT_TO_POINTER(source.device);
+    g_object_set_qdata(G_OBJECT(input), audioDeviceTag(), tag);
+    auto *elements = gst_bin_iterate_recurse(GST_BIN(input));
+    gst_iterator_foreach(elements, tagAudioElement, tag);
+    gst_iterator_free(elements);
+    if (!gst_bin_add(GST_BIN(pipeline), input)) {
+        gst_object_unref(input);
+        audioInputFailed(source);
+        return;
+    }
+    source.bin = input;
     auto *mix = gst_bin_get_by_name(GST_BIN(pipeline), "mix");
     bool ok = gst_element_link(input, mix) && gst_element_sync_state_with_parent(input);
     gst_object_unref(mix);
-    if (!ok) {
-        detachAudio(pipeline, input);
-        post(peer, "warning", std::string(name) + " unavailable");
+    if (!ok)
+        audioInputFailed(source);
+    else
+        source.openedAt = g_get_monotonic_time();
+}
+void Projection::audioInputFailed(AudioInput &source) {
+    if (source.bin)
+        detachAudio(pipeline, source.bin);
+    source.bin = nullptr;
+    ++source.failures;
+    // A newly selected endpoint can be announced before WASAPI can open it.
+    // A later device change always starts a fresh series of attempts.
+    if (source.failures <= 3)
+        source.reopenAt = g_get_monotonic_time() + (G_USEC_PER_SEC << (source.failures - 1));
+    else
+        source.reopenAt = 0;
+    if (source.failures == 1) {
+        post(peer, "warning", std::string(source.name) + " unavailable");
+        audioWarning = true;
+    }
+}
+void Projection::updateAudioInputs() {
+    const gint64 now = g_get_monotonic_time();
+    const unsigned changed = audioDevices.take();
+    for (auto &source : audioInputs) {
+        if (changed & source.device) {
+            source.failures = 0;
+            source.reopenAt = now + 500 * G_TIME_SPAN_MILLISECOND;
+        }
+        if (source.reopenAt && now >= source.reopenAt) {
+            source.reopenAt = 0;
+            if (source.bin) {
+                detachAudio(pipeline, source.bin);
+                source.bin = nullptr;
+            }
+            openAudioInput(source);
+        }
+    }
+    for (auto &source : audioInputs)
+        if (source.bin && now - source.openedAt >= 2 * G_USEC_PER_SEC)
+            source.failures = 0;
+    if (audioWarning && audioInputs[0].bin && audioInputs[1].bin &&
+        !audioInputs[0].failures && !audioInputs[1].failures) {
+        post(peer, "audio-restored");
+        audioWarning = false;
     }
 }
 bool Projection::description(bool offer, std::string &text, std::string &error) {
@@ -333,15 +392,19 @@ void Projection::poll(const Notify &notify) {
         std::string kind, data;
         if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_APPLICATION) {
             const auto *fields = gst_message_get_structure(msg);
-            if (gst_structure_has_name(fields, "projection-capture-ready")) {
-                addAudioInput(true);
-                addAudioInput(false);
+            if (gst_structure_has_name(fields, "projection-capture-ready") && !audioStarted) {
+                audioStarted = true;
+                audioDevices.start();
+                for (auto &source : audioInputs)
+                    openAudioInput(source);
             } else if (gst_structure_has_name(fields, "projection-event")) {
                 kind = gst_structure_get_string(fields, "kind");
                 data = gst_structure_get_string(fields, "data");
                 if (kind == "make-offer")
                     kind = description(true, data, data) ? "offer" : "error";
             }
+        } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_LATENCY) {
+            gst_bin_recalculate_latency(GST_BIN(pipeline));
         } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
             GError *err = nullptr;
             gst_message_parse_error(msg, &err, nullptr);
@@ -349,25 +412,36 @@ void Projection::poll(const Notify &notify) {
             data = err ? err->message : "Media device error";
             if (err)
                 g_error_free(err);
-            for (const char *name : {"microphone", "system-audio"}) {
-                auto *input = gst_bin_get_by_name(GST_BIN(pipeline), name);
-                if (!input)
-                    continue;
-                if (GST_MESSAGE_SRC(msg) == GST_OBJECT(input) ||
-                    gst_object_has_as_ancestor(GST_MESSAGE_SRC(msg), GST_OBJECT(input))) {
-                    detachAudio(pipeline, input);
-                    kind = "warning";
-                    data = std::string(name) + " unavailable";
+            auto *origin = GST_MESSAGE_SRC(msg);
+            unsigned tag = origin ? GPOINTER_TO_UINT(g_object_get_qdata(G_OBJECT(origin), audioDeviceTag())) : 0;
+            for (auto &source : audioInputs) {
+                if (source.bin && origin && (origin == GST_OBJECT(source.bin) ||
+                    gst_object_has_as_ancestor(origin, GST_OBJECT(source.bin)))) {
+                    audioInputFailed(source);
+                    kind.clear();
+                    break;
                 }
-                gst_object_unref(input);
             }
+            // WASAPI and its queue can both post errors for an already retired input.
+            if (tag)
+                kind.clear();
         }
         gst_message_unref(msg);
         if (!kind.empty())
             notify(kind, data);
     }
+    if (audioStarted)
+        updateAudioInputs();
 }
 void Projection::close() {
+    audioDevices.stop();
+    audioStarted = false;
+    audioWarning = false;
+    for (auto &source : audioInputs) {
+        source.bin = nullptr;
+        source.reopenAt = 0;
+        source.failures = 0;
+    }
     desktop.stop();
     if (pipeline)
         gst_element_set_state(pipeline, GST_STATE_NULL);

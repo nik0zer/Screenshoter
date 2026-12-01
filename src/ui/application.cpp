@@ -213,6 +213,11 @@ struct Application {
             SetWindowTextW(window, (L"Screenshoter Supervisor — " + FromUtf8(warning)).c_str());
             return;
         }
+        if (type == "state" && !client() && text == "audio-restored") {
+            warning.clear();
+            SetWindowTextW(window, L"Screenshoter Supervisor");
+            return;
+        }
         if (stopping)
             return;
         if (type == "ice" || (type == "answer" && client()) || (type == "offer" && !client())) {
@@ -364,6 +369,11 @@ struct Application {
                 if (type == "warning") {
                     notice(FromUtf8(value));
                     send("state " + std::to_string(run) + " warn " + value);
+                    return;
+                }
+                if (type == "audio-restored") {
+                    notice(L"Аудиоустройства подключены");
+                    send("state " + std::to_string(run) + " audio-restored");
                     return;
                 }
                 if (!send(type + " " + std::to_string(run) + " " + value))
