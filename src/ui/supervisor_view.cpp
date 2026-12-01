@@ -1,4 +1,5 @@
 #include "supervisor_view.hpp"
+#include "stop_button.hpp"
 #include "control.h"
 #include <algorithm>
 #include <sstream>
@@ -134,6 +135,7 @@ bool SupervisorView::create(HWND p) {
     decline = button(L"Отмена", CancelCode);
     code = child(L"STATIC", L"", PairCode, SS_OWNERDRAW);
     feedback = child(L"STATIC", L"", 0, SS_LEFT | SS_NOPREFIX);
+    stop = CreateStopButton(p, Stop);
     devicesPage = button(L"Устройства", DevicesPage);
     tooltip =
         CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0,
@@ -144,9 +146,13 @@ bool SupervisorView::create(HWND p) {
     ti.uId = (UINT_PTR)connect;
     ti.lpszText = (LPWSTR)L"";
     SendMessageW(tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    ti.uId = reinterpret_cast<UINT_PTR>(stop);
+    ti.lpszText = const_cast<LPWSTR>(
+        L"Двойной щелчок — остановить показ. Удерживайте и тяните, чтобы переместить кнопку.");
+    SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
     SendMessage(tooltip, TTM_SETMAXTIPWIDTH, 0, 360);
     dpiChanged();
-    return address && list && accept && tooltip;
+    return address && list && accept && tooltip && stop;
 }
 SupervisorView::~SupervisorView() {
     release(brush);
@@ -492,6 +498,24 @@ void SupervisorView::drawItem(const DRAWITEMSTRUCT &i) {
         return;
     float w = (i.rcItem.right - i.rcItem.left) * 96.f / dpi,
           h = (i.rcItem.bottom - i.rcItem.top) * 96.f / dpi;
+    if (i.CtlID == Stop) {
+        const bool pressed = (i.itemState & ODS_SELECTED) != 0;
+        const bool hovered = (i.itemState & ODS_HOTLIGHT) != 0;
+        const bool awaitingSecondClick = (i.itemState & ODS_CHECKED) != 0;
+        constexpr unsigned coral = 0xFF8177;
+        surface->Clear(color(pressed ? 0x10212C : hovered ? 0x273D4A : 0x192B37));
+        border(0, 0, w, h, awaitingSecondClick ? coral : 0x83949F, 11);
+        box(14, (h - 13) / 2, 13, 13, coral, 3);
+        text(L"Stop", 35, 0, 46, h, 2, white);
+        box(w - 31, 10, 1, h - 20, 0x536673);
+        for (int row = -1; row <= 1; ++row) {
+            const float y = h / 2 + row * 5 - 1.25f;
+            box(w - 21, y, 2.5f, 2.5f, 0xB5C4CD, 1.25f);
+            box(w - 16, y, 2.5f, 2.5f, 0xB5C4CD, 1.25f);
+        }
+        endDraw();
+        return;
+    }
     if (i.CtlID == DeviceList) {
         drawListRow(i);
         endDraw();

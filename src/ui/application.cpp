@@ -575,7 +575,7 @@ struct Application {
             disconnect = view.disconnect;
             video =
                 widget(L"STATIC", L"", 0, WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_BLACKRECT, 0, 0, 860, 460);
-            stop = CreateStopButton(window, Stop);
+            stop = view.stop;
         }
         if (!ControlInit(client() ? (synthetic ? 2 : 1) : 0))
             return false;

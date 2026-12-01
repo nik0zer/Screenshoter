@@ -56,7 +56,7 @@ class SupervisorView {
     void showNotice(const std::wstring &message);
     std::wstring typedAddress() const;
     SavedDevice selected() const;
-    HWND parent{}, address{}, connect{}, disconnect{}, start{}, list{}, code{}, alias{}, devicesPage{};
+    HWND parent{}, stop{}, address{}, connect{}, disconnect{}, start{}, list{}, code{}, alias{}, devicesPage{};
     bool linked = false, connecting = false, inVideo = false, playing = false;
     int pairId = 0;
     std::wstring peerIP, activeKey, targetIP, pairValue, pairNote;
