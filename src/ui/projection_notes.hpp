@@ -1,12 +1,21 @@
 #pragma once
 #include <windows.h>
+#include <vector>
 
-// The panel belongs to one local projection. Hiding it preserves the draft until that projection ends.
 class ProjectionNotes {
   public:
-    bool open(HWND owner, POINT at);
+    ProjectionNotes() = default;
+    ProjectionNotes(const ProjectionNotes &) = delete;
+    ProjectionNotes &operator=(const ProjectionNotes &) = delete;
+    ~ProjectionNotes() {
+        clear();
+    }
+    HWND open(HWND owner, POINT at);
     void followOwner();
-    void hide();
+    void setVisible(bool visible);
+    bool dialogMessage(MSG &msg) const;
     void clear();
-    HWND window{};
+
+  private:
+    std::vector<HWND> windows;
 };

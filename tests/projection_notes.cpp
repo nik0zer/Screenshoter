@@ -1,9 +1,13 @@
 #include "../src/ui/projection_notes.hpp"
 #include <windowsx.h>
+#include <richedit.h>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <cmath>
 
 namespace {
 void require(bool ok, const char *why) {
@@ -16,7 +20,19 @@ RECT rect(HWND h) {
     return r;
 }
 
-std::uint64_t historyPixels(HWND panel) {
+struct Bitmap {
+    int width, height;
+    std::vector<std::uint32_t> pixels;
+    bool textAtRow(int y, int left, int right) const {
+        for (int x = left; x < right; ++x) {
+            auto rgb = pixels[y * width + x];
+            if (((rgb >> 16) & 255) > 160 && ((rgb >> 8) & 255) > 160 && (rgb & 255) > 160)
+                return true;
+        }
+        return false;
+    }
+};
+Bitmap capture(HWND panel) {
     RECT r{};
     GetClientRect(panel, &r);
     BITMAPINFO bi{};
@@ -28,13 +44,18 @@ std::uint64_t historyPixels(HWND panel) {
     auto old = SelectObject(dc, bmp);
     SendMessageW(panel, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
     GdiFlush();
-    std::uint64_t hash = 14695981039346656037ull;
-    for (int y = MulDiv(50, GetDpiForWindow(panel), 96); y < r.bottom * 2 / 3; ++y)
-        for (int x = 10; x < r.right - 12; ++x)
-            hash = (hash ^ (pixels[y * r.right + x] & 0xffffff)) * 1099511628211ull;
+    Bitmap result{int(r.right), int(r.bottom), {pixels, pixels + r.right * r.bottom}};
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
+    return result;
+}
+std::uint64_t historyPixels(HWND panel) {
+    auto picture = capture(panel);
+    std::uint64_t hash = 14695981039346656037ull;
+    for (int y = MulDiv(50, GetDpiForWindow(panel), 96); y < picture.height * 2 / 3; ++y)
+        for (int x = 10; x < picture.width - 12; ++x)
+            hash = (hash ^ (picture.pixels[y * picture.width + x] & 0xffffff)) * 1099511628211ull;
     return hash;
 }
 void enter(HWND edit, int modifier) {
@@ -52,11 +73,13 @@ void run() {
                                1100, 800, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     require(owner != nullptr, "owner");
     ProjectionNotes notes;
-    require(notes.open(owner, {30, 30}), "open");
-    HWND p = notes.window, e = GetDlgItem(p, 401), send = GetDlgItem(p, 402);
+    HWND p = notes.open(owner, {30, 30});
+    require(p != nullptr, "open");
+    HWND e = GetDlgItem(p, 401), send = GetDlgItem(p, 402);
     require(e && send, "controls");
     BYTE alpha = 0;
-    require(GetLayeredWindowAttributes(p, nullptr, &alpha, nullptr) && alpha > 0 && alpha < 255, "opacity");
+    require(GetLayeredWindowAttributes(p, nullptr, &alpha, nullptr) && alpha >= 128 && alpha <= 175,
+            "opacity");
     SetWindowTextW(e, L" \t");
     require(!IsWindowEnabled(send), "blank draft");
     SetWindowTextW(e, L"Один");
@@ -106,6 +129,82 @@ void run() {
     ClientToScreen(e, &at);
     wheel(e, -WHEEL_DELTA * 2);
     require(SendMessageW(e, EM_GETFIRSTVISIBLELINE, 0, 0) > 0, "draft scroll");
+    // Put the middle of a capital H at the top edge of the editor and inspect the actual painted pixels.
+    std::wstring blocks;
+    for (int i = 0; i < 30; ++i)
+        blocks += L"HHHHHHHH\r\n";
+    SetWindowTextW(e, blocks.c_str());
+    SetFocus(send);
+    POINT pos{};
+    SendMessageW(e, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&pos));
+    RECT format{};
+    SendMessageW(e, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&format));
+    auto full = capture(e);
+    int left = std::max<int>(4, format.left + 3), right = std::min<int>(full.width, 90);
+    int first = format.top;
+    while (first < full.height && !full.textAtRow(first, left, right))
+        ++first;
+    int last = first;
+    while (last < full.height && full.textAtRow(last, left, right))
+        ++last;
+    require(last - first > 4, "draft reference glyph");
+    int half = (first + last) / 2 - format.top;
+    wheel(e, -5);
+    POINT fine{};
+    SendMessageW(e, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&fine));
+    require(fine.y > 0 && fine.y < last - first, "high-resolution wheel scrolls draft by less than one line");
+    pos.y = half;
+    SendMessageW(e, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&pos));
+    auto clipped = capture(e);
+    require(clipped.textAtRow(format.top, left, right) && clipped.textAtRow(format.top + 1, left, right),
+            "top half-line remains painted in draft");
+    bool bottomInk = false;
+    for (int offset = 0; offset < last + 8 && !bottomInk; ++offset) {
+        pos.y = offset;
+        SendMessageW(e, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&pos));
+        auto image = capture(e);
+        int edge = std::min<int>(format.bottom, image.height) - 1;
+        bottomInk = image.textAtRow(edge, left, right) && image.textAtRow(edge - 1, left, right);
+    }
+    require(bottomInk, "bottom half-line remains painted in draft");
+
+    SetWindowTextW(e, L"Первое окно");
+    auto firstHistory = historyPixels(p);
+    HWND other = notes.open(owner, {360, 80});
+    require(other && other != p && IsWindowVisible(p), "two independent panels");
+    HWND otherEdit = GetDlgItem(other, 401);
+    require(!GetWindowTextLengthW(otherEdit) && historyPixels(other) == empty, "new note starts empty");
+    SetWindowTextW(otherEdit, L"Второе окно");
+    enter(otherEdit, 0);
+    GetWindowTextW(e, text, 64);
+    require(std::wstring(text) == L"Первое окно" && historyPixels(p) == firstHistory,
+            "isolated drafts and history");
+    SetWindowTextW(otherEdit, blocks.c_str());
+    enter(otherEdit, 0);
+    POINT inside{30, 85};
+    ClientToScreen(other, &inside);
+    auto historyWheel = [&](int delta) {
+        SendMessageW(other, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), MAKELPARAM(inside.x, inside.y));
+    };
+    historyWheel(WHEEL_DELTA * 120);
+    bool topInk = false, bottomHistoryInk = false;
+    for (int i = 0; i < 100 && !(topInk && bottomHistoryInk); ++i) {
+        auto image = capture(other);
+        float scale = GetDpiForWindow(other) / 96.f;
+        int firstRow = static_cast<int>(std::ceil(48 * scale));
+        int bottomRow = static_cast<int>((image.height / scale - 26 -
+                                          std::clamp((image.height / scale - 78) / 6, 56.f, 100.f)) *
+                                         scale) -
+                        1;
+        topInk |= image.textAtRow(firstRow, 20, image.width - 32) &&
+                  image.textAtRow(firstRow + 1, 20, image.width - 32);
+        bottomHistoryInk |= image.textAtRow(bottomRow, 20, image.width - 32) &&
+                            image.textAtRow(bottomRow - 1, 20, image.width - 32);
+        historyWheel(-4);
+    }
+    require(topInk && bottomHistoryInk, "history paints clipped glyphs at both edges");
+    SendMessageW(other, WM_CLOSE, 0, 0);
+    require(!IsWindow(other) && IsWindowVisible(p), "close only the selected note");
     auto before = rect(p);
     SendMessageW(p, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 90));
     SendMessageW(p, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(65, 105));
@@ -125,8 +224,8 @@ void run() {
 int main() {
     try {
         run();
-        puts("PASS: notes gestures, both newlines, Enter, send, alpha, history and draft scroll, move and "
-             "resize");
+        puts("PASS: independent translucent notes, partial glyphs at all four text edges, editing, scroll "
+             "and resize");
         return 0;
     } catch (const std::exception &e) {
         fprintf(stderr, "FAIL: %s\n", e.what());

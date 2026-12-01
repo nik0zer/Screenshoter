@@ -1,5 +1,6 @@
 #include "projection_notes.hpp"
 #include <commctrl.h>
+#include <richedit.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <windowsx.h>
@@ -15,6 +16,7 @@ using Microsoft::WRL::ComPtr;
 constexpr wchar_t ClassName[] = L"ScreenshoterProjectionNotes";
 enum { Draft = 401, Add, Close };
 constexpr unsigned background = 0x202226, composer = 0x303338, bubble = 0x36393F, paper = 0xF5F5F3;
+constexpr BYTE panelOpacity = 160;
 constexpr COLORREF editorBackground = RGB(48, 51, 56);
 constexpr float top = 48, radius = 16;
 struct Entry {
@@ -34,6 +36,7 @@ int scale(int value, UINT dpi) {
 LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 struct Panel {
     HWND h{}, owner{}, edit{}, send{}, close{};
+    std::vector<HWND> *siblings{};
     HFONT font{};
     UINT dpi = 96;
     // Left, top, width and height in owner-relative DIPs.
@@ -96,19 +99,26 @@ struct Panel {
         if (FAILED(format(15, DWRITE_FONT_WEIGHT_NORMAL, body.GetAddressOf())) ||
             FAILED(format(16, DWRITE_FONT_WEIGHT_SEMI_BOLD, title.GetAddressOf())))
             return false;
-        edit = child(L"EDIT", L"", Draft, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL);
+        static const HMODULE richEdit =
+            LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!richEdit)
+            return false;
+        edit = child(MSFTEDIT_CLASS, L"", Draft, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL);
         send = child(L"BUTTON", L"Отправить", Add, BS_OWNERDRAW);
         close = child(L"BUTTON", L"Закрыть", Close, BS_OWNERDRAW);
         if (!edit || !send || !close ||
             !SetWindowSubclass(edit, editProc, 1, reinterpret_cast<DWORD_PTR>(this)))
             return false;
-        SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
+        SendMessageW(edit, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTILEVELUNDO, 0);
+        SendMessageW(edit, EM_EXLIMITTEXT, 0, 0x7ffffffe);
+        SendMessageW(edit, EM_SETBKGNDCOLOR, 0, editorBackground);
+        SendMessageW(edit, EM_SETEVENTMASK, 0, SendMessageW(edit, EM_GETEVENTMASK, 0, 0) | ENM_CHANGE);
         EnableWindow(send, FALSE);
         GESTURECONFIG pan{GID_PAN, GC_PAN | GC_PAN_WITH_SINGLE_FINGER_VERTICALLY | GC_PAN_WITH_INERTIA, 0};
         SetGestureConfig(h, 0, 1, &pan, sizeof(pan));
         SetGestureConfig(edit, 0, 1, &pan, sizeof(pan));
         setFont();
-        return SetLayeredWindowAttributes(h, 0, 225, LWA_ALPHA) != FALSE;
+        return SetLayeredWindowAttributes(h, 0, panelOpacity, LWA_ALPHA) != FALSE;
     }
     void setFont() {
         dpi = GetDpiForWindow(h);
@@ -121,6 +131,11 @@ struct Panel {
         if (font)
             DeleteObject(font);
         font = next;
+        CHARFORMAT2W format{};
+        format.cbSize = sizeof(format);
+        format.dwMask = CFM_COLOR;
+        format.crTextColor = RGB(245, 245, 243);
+        SendMessageW(edit, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&format));
     }
     void measure(Entry &e) {
         float maxWidth = std::max(8.f, width - 86.f);
@@ -388,12 +403,15 @@ struct Panel {
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
     void draftScroll(float delta) {
-        draftRemainder += delta;
-        const int lines = static_cast<int>(draftRemainder / 20.f);
-        if (lines) {
-            SendMessageW(edit, EM_LINESCROLL, 0, lines);
-            draftRemainder -= lines * 20.f;
-        }
+        draftRemainder += delta * dpi / 96.f;
+        const int pixels = static_cast<int>(draftRemainder);
+        if (!pixels)
+            return;
+        draftRemainder -= pixels;
+        POINT pos{};
+        SendMessageW(edit, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&pos));
+        pos.y = std::max<LONG>(0, pos.y + pixels);
+        SendMessageW(edit, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&pos));
     }
     bool pan(LPARAM l, bool draft) {
         auto handle = reinterpret_cast<HGESTUREINFO>(l);
@@ -433,7 +451,6 @@ LRESULT CALLBACK editProc(HWND edit, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD
     auto &p = *reinterpret_cast<Panel *>(data);
     if (m == WM_SETTEXT) {
         const auto result = DefSubclassProc(edit, m, w, l);
-        // A multiline EDIT does not send EN_CHANGE for WM_SETTEXT.
         p.changed();
         return result;
     }
@@ -487,7 +504,9 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!p)
             return FALSE;
         p->h = h;
-        p->owner = reinterpret_cast<CREATESTRUCTW *>(l)->hwndParent;
+        auto *create = reinterpret_cast<CREATESTRUCTW *>(l);
+        p->owner = create->hwndParent;
+        p->siblings = static_cast<std::vector<HWND> *>(create->lpCreateParams);
         SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(p));
     }
     if (!p)
@@ -575,10 +594,10 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     case WM_CLOSE:
-        ShowWindow(h, SW_HIDE);
-        SetActiveWindow(p->owner);
+        DestroyWindow(h);
         return 0;
     case WM_NCDESTROY:
+        p->siblings->erase(std::remove(p->siblings->begin(), p->siblings->end(), h), p->siblings->end());
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         delete p;
         break;
@@ -586,22 +605,21 @@ LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 } // namespace
-bool ProjectionNotes::open(HWND owner, POINT at) {
-    if (!window) {
-        WNDCLASSW c{};
-        c.hInstance = GetModuleHandleW(nullptr);
-        c.lpfnWndProc = panelProc;
-        c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        c.lpszClassName = ClassName;
-        if (!RegisterClassW(&c) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-            return false;
-        RECT b = videoBounds(owner);
-        window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, ClassName, L"Заметки",
-                                 WS_POPUP | WS_CLIPCHILDREN, b.left, b.top, 1, 1, owner, nullptr, c.hInstance,
-                                 nullptr);
-        if (!window)
-            return false;
-    }
+HWND ProjectionNotes::open(HWND owner, POINT at) {
+    WNDCLASSW c{};
+    c.hInstance = GetModuleHandleW(nullptr);
+    c.lpfnWndProc = panelProc;
+    c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    c.lpszClassName = ClassName;
+    if (!RegisterClassW(&c) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return nullptr;
+    RECT b = videoBounds(owner);
+    HWND window =
+        CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, ClassName, L"Заметки", WS_POPUP | WS_CLIPCHILDREN,
+                        b.left, b.top, 1, 1, owner, nullptr, c.hInstance, &windows);
+    if (!window)
+        return nullptr;
+    windows.push_back(window);
     auto &p = *reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     const auto d = GetDpiForWindow(owner);
     p.x = MulDiv(at.x, 96, d);
@@ -610,19 +628,29 @@ bool ProjectionNotes::open(HWND owner, POINT at) {
     ShowWindow(window, SW_SHOW);
     SetActiveWindow(window);
     SetFocus(p.edit);
-    return true;
+    return window;
 }
 void ProjectionNotes::followOwner() {
-    if (window && IsWindowVisible(window))
-        reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->follow();
+    for (HWND window : windows)
+        if (IsWindowVisible(window))
+            reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->follow();
 }
-void ProjectionNotes::hide() {
-    if (window)
-        ShowWindow(window, SW_HIDE);
+void ProjectionNotes::setVisible(bool visible) {
+    for (HWND window : windows) {
+        if (visible)
+            reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->follow();
+        ShowWindow(window, visible ? SW_SHOWNA : SW_HIDE);
+    }
+}
+bool ProjectionNotes::dialogMessage(MSG &msg) const {
+    if (windows.empty() || !msg.hwnd)
+        return false;
+    HWND panel = GetAncestor(msg.hwnd, GA_ROOT);
+    return std::find(windows.begin(), windows.end(), panel) != windows.end() && IsDialogMessageW(panel, &msg);
 }
 void ProjectionNotes::clear() {
-    if (window) {
+    std::vector<HWND> closing;
+    closing.swap(windows);
+    for (HWND window : closing)
         DestroyWindow(window);
-        window = nullptr;
-    }
 }

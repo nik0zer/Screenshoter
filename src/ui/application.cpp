@@ -78,7 +78,7 @@ struct Application {
         EnableWindow(start, !busy && !stopping);
     }
     void dashboard() {
-        notes.hide();
+        notes.setVisible(false);
         view.inVideo = false;
         ShowWindow(video, SW_HIDE);
         ShowWindow(stop, SW_HIDE);
@@ -161,6 +161,7 @@ struct Application {
     }
     void displayVideo() {
         view.inVideo = true;
+        notes.setVisible(true);
         syncViewer();
         ShowWindow(video, SW_SHOWNA);
         ShowWindow(stop, SW_SHOWNA);
@@ -816,8 +817,7 @@ int RunApplication(HINSTANCE instance, int show, bool (*snapshot)(bool)) {
         ShowWindow(h, show);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (app.notes.window && (msg.hwnd == app.notes.window || IsChild(app.notes.window, msg.hwnd)) &&
-            IsDialogMessageW(app.notes.window, &msg))
+        if (app.notes.dialogMessage(msg))
             continue;
         if (!snapshot && IsDialogMessageW(h, &msg))
             continue;

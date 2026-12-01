@@ -150,15 +150,23 @@ def scenario(path, env, capture_png=True):
         ui.PostMessageW(draft, 0x101, 13, 0xC0000001)
         wait(lambda: text(draft) == "", "Enter appended the note")
         message(draft, 12, 0, c.addressof(value))
-        message(note, 0x10)
-        assert not ui.IsWindowVisible(note)
-        message(vw, 0x203, 1, location)
-        assert ui.IsWindowVisible(note) and text(draft) == value.value
+        message(vw, 0x203, 1, (310 << 16) | 50)
+        notes = windows(viewer.pid, "ScreenshoterProjectionNotes")
+        assert len(notes) == 2 and all(ui.IsWindowVisible(h) for h in notes)
+        other_note = next(h for h in notes if h != note)
+        other_draft = ui.GetDlgItem(other_note, 401)
+        assert text(other_draft) == "" and text(draft) == value.value
+        other_value = c.create_unicode_buffer("Вторая независимая заметка")
+        message(other_draft, 12, 0, c.addressof(other_value))
+        assert text(draft) == value.value
         message(vw, 0x111, 118)  # devices dashboard while streaming
-        assert not ui.IsWindowVisible(note)
+        assert not any(ui.IsWindowVisible(h) for h in notes)
         wait(lambda: ui.IsWindowVisible(start) and text(start) == "Вернуться к показу", "devices during projection")
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "return to running projection")
+        assert all(ui.IsWindowVisible(h) for h in notes)
+        message(other_note, 0x10)
+        assert windows(viewer.pid, "ScreenshoterProjectionNotes") == [note] and text(draft) == value.value
         client_has_no_windows()
         snapshot()
         click(stop)
