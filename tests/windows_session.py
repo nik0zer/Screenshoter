@@ -1,6 +1,7 @@
 """Run both Windows apps on loopback with fresh identities and generated media."""
 import ctypes as c
 from ctypes import wintypes as w
+import json
 import os
 from pathlib import Path
 import re
@@ -101,24 +102,42 @@ def scenario(path, env, capture_png=True):
                 with image.open("rb") as handle:
                     assert handle.read(8) == bytes.fromhex("89504e470d0a1a0a")
         snapshot()
-        edit = wait(lambda: windows(viewer.pid, "Edit", vw), "address input")[0]
+        edit = wait(lambda: ui.GetDlgItem(vw, 121), "address input")
+        wait(lambda: ui.IsWindowVisible(edit), "visible address input")
         host = c.create_unicode_buffer("127.0.0.1")
         message(edit, 12, 0, c.addressof(host))
         message(cw, 0x111, 105)  # enable first pairing for 90 seconds
         ui.PostMessageW(vw, 0x111, 101, 0)
-        dialog = wait(lambda: windows(viewer.pid, "#32770"), "supervisor pairing dialog")[0]
-        prompt = " ".join(text(h) for h in windows(viewer.pid, "Static", dialog))
-        code = re.search(r"\b\d{6}\b", prompt)
-        assert code, prompt
-        wait(lambda: code.group() in text(cw), "matching code in client tray status")
+        code_control = ui.GetDlgItem(vw, 123)
+        wait(lambda: ui.IsWindowVisible(code_control), "pairing panel")
+        code = text(code_control)
+        assert re.fullmatch(r"\d{6}", code), code
+        wait(lambda: code in text(cw), "matching code in client tray status")
         client_has_no_windows()
-        message(cw, 0x111, 108)  # approve the pending peer through the client tray command
-        ui.PostMessageW(dialog, 0x111, 6, 0)
+        message(cw, 0x111, 108)
+        message(vw, 0x111, 116)
         start = ui.GetDlgItem(vw, 103)
         stop = ui.GetDlgItem(vw, 104)
         wait(lambda: ui.IsWindowVisible(start), "connected")
+        assert ui.IsWindowVisible(edit), "address must stay available while connected"
+        message(vw, 0x111, 113)
+        alias = ui.GetDlgItem(vw, 122)
+        renamed = c.create_unicode_buffer("Рабочий ноутбук")
+        message(alias, 12, 0, c.addressof(renamed))
+        message(vw, 0x111, 114)
+        book = Path(env["LOCALAPPDATA"]) / "Screenshoter/supervisor/devices.json"
+        assert json.loads(book.read_text(encoding="utf-8"))[0]["name"] == renamed.value
+        other = c.create_unicode_buffer("127.0.0.2")
+        message(edit, 12, 0, c.addressof(other))
+        message(vw, 0x111, 101)
+        wait(lambda: text(ui.GetDlgItem(vw, 101)) == "Переподключиться", "failed switch")
+        assert ui.IsWindowVisible(start)
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "first decoded video frame")
+        message(vw, 0x111, 118)  # devices dashboard while streaming
+        wait(lambda: ui.IsWindowVisible(start) and text(start) == "Вернуться к показу", "devices during projection")
+        message(vw, 0x111, 103)
+        wait(lambda: ui.IsWindowVisible(stop), "return to running projection")
         client_has_no_windows()
         snapshot()
         click(stop)
@@ -142,11 +161,17 @@ def scenario(path, env, capture_png=True):
         message(cw, 0x312, 2)
         wait(lambda: ui.IsWindowVisible(start) and not ui.IsWindowVisible(cw), "hotkey stop")
         message(vw, 0x111, 102)
-        wait(lambda: ui.IsWindowVisible(edit), "disconnect")
-        message(vw, 0x111, 101)
-        wait(lambda: ui.IsWindowVisible(start), "pinned reconnect")
+        wait(lambda: not ui.IsWindowVisible(start) and ui.IsWindowVisible(edit), "disconnect")
+        message(vw, 0x111, 111)
+        wait(lambda: ui.IsWindowVisible(start), "pinned reconnect from device list")
         client_has_no_windows()
-        print("PASS: no client windows, paired, projected, dragged Stop, double-click stop, hotkey restart/stop, reconnected")
+        ui.PostMessageW(vw, 0x111, 115, 0)  # forget the selected device
+        dialog = wait(lambda: windows(viewer.pid, "#32770"), "forget confirmation")[0]
+        message(dialog, 0x111, 6)  # IDYES
+        wait(lambda: not ui.IsWindowVisible(start), "forgotten client disconnected")
+        assert json.loads(book.read_text(encoding="utf-8")) == []
+        assert message(ui.GetDlgItem(vw, 120), 0x18B) == 0  # LB_GETCOUNT
+        print("PASS: paired, renamed, preserved session on failed switch, projected, dragged and double-clicked Stop, restarted by hotkey, reconnected by saved key and forgot the device")
     except Exception:
         for p in (client,viewer):
             for name in ("ScreenshoterClient","ScreenshoterSupervisor","#32770"):
