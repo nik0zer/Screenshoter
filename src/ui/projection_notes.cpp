@@ -1,0 +1,628 @@
+#include "projection_notes.hpp"
+#include <commctrl.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <windowsx.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <cmath>
+#include <cwctype>
+#include <string>
+#include <vector>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+constexpr wchar_t ClassName[] = L"ScreenshoterProjectionNotes";
+enum { Draft = 401, Add, Close };
+constexpr unsigned background = 0x202226, composer = 0x303338, bubble = 0x36393F, paper = 0xF5F5F3;
+constexpr COLORREF editorBackground = RGB(48, 51, 56);
+constexpr float top = 48, radius = 16;
+struct Entry {
+    std::wstring text;
+    ComPtr<IDWriteTextLayout> layout;
+    float y{}, width{}, height{};
+};
+RECT videoBounds(HWND owner) {
+    RECT r{};
+    GetClientRect(owner, &r);
+    MapWindowPoints(owner, nullptr, reinterpret_cast<POINT *>(&r), 2);
+    return r;
+}
+int scale(int value, UINT dpi) {
+    return MulDiv(value, dpi, 96);
+}
+LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+struct Panel {
+    HWND h{}, owner{}, edit{}, send{}, close{};
+    HFONT font{};
+    UINT dpi = 96;
+    // Left, top, width and height in owner-relative DIPs.
+    int x = 0, y = 0, cx = 426, cy = 374;
+    float width = 426, height = 374, composerY = 304, scroll = 0, total = 0;
+    float grab = 0, draftRemainder = 0;
+    int gestureY = 0, motion = HTNOWHERE;
+    POINT press{};
+    RECT initial{};
+    bool canSend = false;
+    std::vector<Entry> entries;
+    ComPtr<ID2D1Factory> factory;
+    ComPtr<IDWriteFactory> writer;
+    ComPtr<ID2D1DCRenderTarget> target;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> body, title;
+    ~Panel() {
+        if (font)
+            DeleteObject(font);
+    }
+    int px(float n) const {
+        return int(std::lround(n * dpi / 96.f));
+    }
+    float dip(int n) const {
+        return n * 96.f / dpi;
+    }
+    float viewport() const {
+        return std::max(1.f, composerY - 12 - top);
+    }
+    float limit() const {
+        return std::max(0.f, total - viewport());
+    }
+    float thumbHeight() const {
+        return std::min(viewport(), std::max(22.f, viewport() * viewport() / std::max(total, 1.f)));
+    }
+    float thumbY() const {
+        return top + (viewport() - thumbHeight()) * scroll / std::max(limit(), 1.f);
+    }
+    void redraw() {
+        InvalidateRect(h, nullptr, FALSE);
+    }
+    void scrollTo(float value) {
+        scroll = std::clamp(value, 0.f, limit());
+        redraw();
+    }
+    HWND child(const wchar_t *cls, const wchar_t *label, int id, DWORD style) {
+        return CreateWindowExW(0, cls, label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, 0, 0, 1, 1, h,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
+                               nullptr);
+    }
+    bool init() {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
+            FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown **>(writer.GetAddressOf()))))
+            return false;
+        auto format = [&](float size, DWRITE_FONT_WEIGHT weight, IDWriteTextFormat **out) {
+            return writer->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, size, L"ru-RU", out);
+        };
+        if (FAILED(format(15, DWRITE_FONT_WEIGHT_NORMAL, body.GetAddressOf())) ||
+            FAILED(format(16, DWRITE_FONT_WEIGHT_SEMI_BOLD, title.GetAddressOf())))
+            return false;
+        edit = child(L"EDIT", L"", Draft, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL);
+        send = child(L"BUTTON", L"Отправить", Add, BS_OWNERDRAW);
+        close = child(L"BUTTON", L"Закрыть", Close, BS_OWNERDRAW);
+        if (!edit || !send || !close ||
+            !SetWindowSubclass(edit, editProc, 1, reinterpret_cast<DWORD_PTR>(this)))
+            return false;
+        SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
+        EnableWindow(send, FALSE);
+        GESTURECONFIG pan{GID_PAN, GC_PAN | GC_PAN_WITH_SINGLE_FINGER_VERTICALLY | GC_PAN_WITH_INERTIA, 0};
+        SetGestureConfig(h, 0, 1, &pan, sizeof(pan));
+        SetGestureConfig(edit, 0, 1, &pan, sizeof(pan));
+        setFont();
+        return SetLayeredWindowAttributes(h, 0, 225, LWA_ALPHA) != FALSE;
+    }
+    void setFont() {
+        dpi = GetDpiForWindow(h);
+        if (!dpi)
+            dpi = 96;
+        HFONT next =
+            CreateFontW(-px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
+        if (font)
+            DeleteObject(font);
+        font = next;
+    }
+    void measure(Entry &e) {
+        float maxWidth = std::max(8.f, width - 86.f);
+        e.layout.Reset();
+        if (FAILED(writer->CreateTextLayout(e.text.data(), static_cast<UINT32>(e.text.size()), body.Get(),
+                                            maxWidth, 1.0e7f, e.layout.GetAddressOf())))
+            return;
+        DWRITE_TEXT_METRICS m{};
+        e.layout->GetMetrics(&m);
+        e.y = total + 5;
+        e.width = std::min(maxWidth, std::ceil(m.widthIncludingTrailingWhitespace)) + 24;
+        e.height = std::ceil(m.height) + 16;
+        total = e.y + e.height + 6;
+    }
+    void layout() {
+        if (!edit)
+            return;
+        RECT r{};
+        GetClientRect(h, &r);
+        bool atEnd = scroll >= limit() - .5f;
+        const float oldWidth = width;
+        width = dip(r.right);
+        height = dip(r.bottom);
+        const float inputHeight = std::clamp((height - 78) / 6, 56.f, 100.f);
+        composerY = height - 14 - inputHeight;
+        auto place = [&](HWND c, float l, float t, float w, float ht) {
+            SetWindowPos(c, nullptr, px(l), px(t), std::max(1, px(w)), std::max(1, px(ht)),
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+        };
+        place(close, width - 44, 8, 30, 30);
+        place(edit, 27, composerY + 8, width - 99, inputHeight - 16);
+        place(send, width - 54, composerY + (inputHeight - 32) / 2, 32, 32);
+        if (width != oldWidth) {
+            total = 0;
+            for (auto &entry : entries)
+                measure(entry);
+        }
+        scroll = atEnd ? limit() : std::min(scroll, limit());
+        const int round = 2 * px(radius);
+        HRGN region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, round, round);
+        if (region && !SetWindowRgn(h, region, TRUE))
+            DeleteObject(region);
+        redraw();
+    }
+    void changed() {
+        const int n = GetWindowTextLengthW(edit);
+        std::wstring s(n + 1, 0);
+        GetWindowTextW(edit, s.data(), n + 1);
+        canSend = std::any_of(s.begin(), s.begin() + n, [](wchar_t ch) { return !std::iswspace(ch); });
+        EnableWindow(send, canSend);
+        InvalidateRect(send, nullptr, FALSE);
+        InvalidateRect(edit, nullptr, FALSE);
+    }
+    void append() {
+        if (!canSend)
+            return;
+        const int n = GetWindowTextLengthW(edit);
+        std::wstring s(n + 1, 0);
+        s.resize(GetWindowTextW(edit, s.data(), n + 1));
+        entries.push_back({std::move(s)});
+        measure(entries.back());
+        SetWindowTextW(edit, L"");
+        SetFocus(edit);
+        scrollTo(limit());
+    }
+    void follow() {
+        if (IsIconic(owner))
+            return;
+        RECT b = videoBounds(owner);
+        int w = std::min<int>(b.right - b.left, scale(cx, GetDpiForWindow(owner)));
+        int ht = std::min<int>(b.bottom - b.top, scale(cy, GetDpiForWindow(owner)));
+        if (w <= 0 || ht <= 0)
+            return;
+        const auto d = GetDpiForWindow(owner);
+        int l = std::clamp<int>(b.left + scale(x, d), b.left, b.right - w);
+        int t = std::clamp<int>(b.top + scale(y, d), b.top, b.bottom - ht);
+        SetWindowPos(h, nullptr, l, t, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    bool begin(HDC dc, const RECT &r) {
+        if (!target) {
+            auto prop = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            if (FAILED(factory->CreateDCRenderTarget(&prop, target.GetAddressOf())))
+                return false;
+            if (FAILED(target->CreateSolidColorBrush(D2D1::ColorF(0u), brush.GetAddressOf()))) {
+                target.Reset();
+                return false;
+            }
+        }
+        if (FAILED(target->BindDC(dc, &r)))
+            return false;
+        target->SetDpi(float(dpi), float(dpi));
+        target->BeginDraw();
+        return true;
+    }
+    void end() {
+        if (FAILED(target->EndDraw())) {
+            brush.Reset();
+            target.Reset();
+            redraw();
+        }
+    }
+    void color(unsigned c) {
+        brush->SetColor(D2D1::ColorF(c));
+    }
+    void round(float l, float t, float r, float b, float rad, unsigned c, bool outline = false) {
+        auto shape = D2D1::RoundedRect(D2D1::RectF(l, t, r, b), rad, rad);
+        color(c);
+        if (outline)
+            target->DrawRoundedRectangle(shape, brush.Get());
+        else
+            target->FillRoundedRectangle(shape, brush.Get());
+    }
+    void line(float x1, float y1, float x2, float y2, float stroke, unsigned c) {
+        color(c);
+        target->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), brush.Get(), stroke);
+    }
+    void label(const wchar_t *s, IDWriteTextFormat *fmt, D2D1_RECT_F bounds, unsigned c) {
+        color(c);
+        target->DrawText(s, static_cast<UINT32>(wcslen(s)), fmt, bounds, brush.Get(),
+                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    void paint(HDC dc) {
+        RECT r{};
+        GetClientRect(h, &r);
+        if (!begin(dc, r))
+            return;
+        target->Clear(D2D1::ColorF(background));
+        round(.5f, .5f, width - .5f, height - .5f, radius, 0x64666A, true);
+        round(18, 16, 32, 31, 2, 0xB8BDC3, true);
+        line(21, 21, 29, 21, 1, 0xB8BDC3);
+        line(21, 25, 27, 25, 1, 0xB8BDC3);
+        label(L"Заметки", title.Get(), D2D1::RectF(42, 12, width - 50, 38), paper);
+        line(15, 44, width - 15, 44, 1, 0x404347);
+        target->PushAxisAlignedClip(D2D1::RectF(13, top, width - 7, top + viewport()),
+                                    D2D1_ANTIALIAS_MODE_ALIASED);
+        if (entries.empty()) {
+            body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            label(L"Здесь появятся ваши заметки", body.Get(),
+                  D2D1::RectF(17, top + viewport() / 2 - 11, width - 17, top + viewport()), 0xA6AAB0);
+            body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+        auto first = std::lower_bound(entries.begin(), entries.end(), scroll,
+                                      [](const Entry &e, float p) { return e.y + e.height < p; });
+        for (auto it = first; it != entries.end() && it->y < scroll + viewport(); ++it) {
+            if (!it->layout)
+                continue;
+            const float right = width - 24, l = right - it->width, t = top + it->y - scroll;
+            round(l, t, right, t + it->height, 10, bubble);
+            color(paper);
+            target->DrawTextLayout(D2D1::Point2F(l + 12, t + 8), it->layout.Get(), brush.Get());
+        }
+        if (limit() > 0)
+            round(width - 14, thumbY(), width - 10, thumbY() + thumbHeight(), 2, 0x969BA2);
+        target->PopAxisAlignedClip();
+        round(13, composerY, width - 13, height - 13, 13, composer);
+        round(13.5f, composerY + .5f, width - 13.5f, height - 13.5f, 13,
+              GetFocus() == edit ? 0x777C83 : 0x55595E, true);
+        end();
+    }
+    void drawAction(const DRAWITEMSTRUCT &i) {
+        if (!begin(i.hDC, i.rcItem))
+            return;
+        const float w = dip(i.rcItem.right - i.rcItem.left), ht = dip(i.rcItem.bottom - i.rcItem.top),
+                    mx = w / 2, my = ht / 2;
+        const bool add = i.CtlID == Add, pushed = i.itemState & ODS_SELECTED,
+                   focused = i.itemState & ODS_FOCUS;
+        target->Clear(D2D1::ColorF(add ? composer : background));
+        if (add) {
+            round(1, 1, w - 1, ht - 1, mx, canSend ? (pushed ? 0xC6C9CE : paper) : 0x494D53);
+            unsigned fg = canSend ? background : 0xA5A9B0;
+            line(mx, my + 6, mx, my - 6, 1.8f, fg);
+            line(mx, my - 6, mx - 5, my - 1, 1.8f, fg);
+            line(mx, my - 6, mx + 5, my - 1, 1.8f, fg);
+        } else {
+            if (pushed)
+                round(1, 1, w - 1, ht - 1, 8, bubble);
+            line(mx - 4, my - 4, mx + 4, my + 4, 1.5f, 0xD4D5D6);
+            line(mx + 4, my - 4, mx - 4, my + 4, 1.5f, 0xD4D5D6);
+        }
+        if (focused)
+            round(.5f, .5f, w - .5f, ht - .5f, add ? mx : 8, 0xAAB3BD, true);
+        end();
+    }
+    int hit(POINT p) const {
+        const float l = dip(p.x), t = dip(p.y);
+        const float edge = 7, corner = 17;
+        const bool left = l<edge, right = l> width - edge, up = t<edge, down = t> height - edge;
+        if (l < corner && t < corner)
+            return HTTOPLEFT;
+        if (l > width - corner && t < corner)
+            return HTTOPRIGHT;
+        if (l < corner && t > height - corner)
+            return HTBOTTOMLEFT;
+        if (l > width - corner && t > height - corner)
+            return HTBOTTOMRIGHT;
+        if (left)
+            return HTLEFT;
+        if (right)
+            return HTRIGHT;
+        if (up)
+            return HTTOP;
+        if (down)
+            return HTBOTTOM;
+        if (limit() > 0 && l >= width - 21 && t >= top && t < top + viewport())
+            return HTVSCROLL;
+        if (l >= 13 && l <= width - 13 && t >= composerY && t <= height - 13)
+            return HTCLIENT;
+        return HTCAPTION;
+    }
+    void startDrag(POINT p) {
+        motion = hit(p);
+        if (motion == HTCLIENT) {
+            SetFocus(edit);
+            motion = HTNOWHERE;
+            return;
+        }
+        if (motion == HTVSCROLL) {
+            const float t = dip(p.y);
+            grab = t >= thumbY() && t <= thumbY() + thumbHeight() ? t - thumbY() : thumbHeight() / 2;
+        }
+        press = p;
+        ClientToScreen(h, &press);
+        GetWindowRect(h, &initial);
+        SetCapture(h);
+        if (motion == HTVSCROLL)
+            drag(p);
+    }
+    void drag(POINT p) {
+        if (motion == HTNOWHERE)
+            return;
+        if (motion == HTVSCROLL) {
+            scrollTo((dip(p.y) - top - grab) * limit() / std::max(1.f, viewport() - thumbHeight()));
+            return;
+        }
+        ClientToScreen(h, &p);
+        int dx = p.x - press.x, dy = p.y - press.y;
+        RECT b = videoBounds(owner), r = initial;
+        int minW = std::min<int>(px(250), b.right - b.left), minH = std::min<int>(px(208), b.bottom - b.top);
+        if (minW <= 0 || minH <= 0)
+            return;
+        if (motion == HTCAPTION) {
+            int w = r.right - r.left, ht = r.bottom - r.top;
+            r.left = std::clamp<LONG>(r.left + dx, b.left, std::max(b.left, b.right - w));
+            r.top = std::clamp<LONG>(r.top + dy, b.top, std::max(b.top, b.bottom - ht));
+            r.right = r.left + w;
+            r.bottom = r.top + ht;
+        } else {
+            if (motion == HTLEFT || motion == HTTOPLEFT || motion == HTBOTTOMLEFT)
+                r.left = std::clamp<LONG>(r.left + dx, b.left, std::max(b.left, r.right - minW));
+            if (motion == HTRIGHT || motion == HTTOPRIGHT || motion == HTBOTTOMRIGHT)
+                r.right = std::clamp<LONG>(r.right + dx, std::min(r.left + minW, b.right), b.right);
+            if (motion == HTTOP || motion == HTTOPLEFT || motion == HTTOPRIGHT)
+                r.top = std::clamp<LONG>(r.top + dy, b.top, std::max(b.top, r.bottom - minH));
+            if (motion == HTBOTTOM || motion == HTBOTTOMLEFT || motion == HTBOTTOMRIGHT)
+                r.bottom = std::clamp<LONG>(r.bottom + dy, std::min(r.top + minH, b.bottom), b.bottom);
+        }
+        const UINT d = GetDpiForWindow(owner);
+        x = MulDiv(r.left - b.left, 96, d);
+        y = MulDiv(r.top - b.top, 96, d);
+        cx = MulDiv(r.right - r.left, 96, d);
+        cy = MulDiv(r.bottom - r.top, 96, d);
+        SetWindowPos(h, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    void draftScroll(float delta) {
+        draftRemainder += delta;
+        const int lines = static_cast<int>(draftRemainder / 20.f);
+        if (lines) {
+            SendMessageW(edit, EM_LINESCROLL, 0, lines);
+            draftRemainder -= lines * 20.f;
+        }
+    }
+    bool pan(LPARAM l, bool draft) {
+        auto handle = reinterpret_cast<HGESTUREINFO>(l);
+        GESTUREINFO info{sizeof(info)};
+        if (!GetGestureInfo(handle, &info) || info.dwID != GID_PAN)
+            return false;
+        if (!(info.dwFlags & GF_BEGIN)) {
+            float delta = dip(gestureY - info.ptsLocation.y);
+            if (draft)
+                draftScroll(delta);
+            else
+                scrollTo(scroll + delta);
+        }
+        gestureY = info.ptsLocation.y;
+        CloseGestureInfoHandle(handle);
+        return true;
+    }
+};
+float wheelDistance(WPARAM w, float page) {
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    return -GET_WHEEL_DELTA_WPARAM(w) / float(WHEEL_DELTA) *
+           (lines == WHEEL_PAGESCROLL ? page : 20.f * lines);
+}
+void routeWheel(Panel &p, WPARAM w, LPARAM l) {
+    POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    ScreenToClient(p.h, &pt);
+    if (p.dip(pt.y) >= p.composerY) {
+        RECT r{};
+        GetClientRect(p.edit, &r);
+        p.draftScroll(wheelDistance(w, p.dip(r.bottom)));
+    } else {
+        p.scrollTo(p.scroll + wheelDistance(w, p.viewport()));
+    }
+}
+LRESULT CALLBACK editProc(HWND edit, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    auto &p = *reinterpret_cast<Panel *>(data);
+    if (m == WM_SETTEXT) {
+        const auto result = DefSubclassProc(edit, m, w, l);
+        // A multiline EDIT does not send EN_CHANGE for WM_SETTEXT.
+        p.changed();
+        return result;
+    }
+    if (m == WM_GETDLGCODE && (w == VK_RETURN || w == VK_ESCAPE))
+        return DLGC_WANTMESSAGE;
+    if (m == WM_KEYDOWN && w == VK_ESCAPE) {
+        SendMessageW(p.h, WM_CLOSE, 0, 0);
+        return 0;
+    }
+    if (m == WM_CHAR && (w == '\r' || w == '\n')) {
+        if (w == '\n' || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0)
+            SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\r\n"));
+        else
+            p.append();
+        return 0;
+    }
+    if (m == WM_MOUSEWHEEL) {
+        routeWheel(p, w, l);
+        return 0;
+    }
+    if (m == WM_GESTURE && p.pan(l, true))
+        return 0;
+    if (m == WM_PAINT || m == WM_PRINTCLIENT) {
+        auto result = DefSubclassProc(edit, m, w, l);
+        if (!GetWindowTextLengthW(edit)) {
+            HDC dc = m == WM_PRINTCLIENT ? reinterpret_cast<HDC>(w) : GetDC(edit);
+            if (dc) {
+                int saved = SaveDC(dc);
+                RECT r{};
+                SendMessageW(edit, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&r));
+                SelectObject(dc, p.font);
+                SetTextColor(dc, RGB(165, 168, 173));
+                SetBkMode(dc, TRANSPARENT);
+                DrawTextW(dc, L"Напишите заметку…", -1, &r,
+                          DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS);
+                RestoreDC(dc, saved);
+                if (m == WM_PAINT)
+                    ReleaseDC(edit, dc);
+            }
+        }
+        return result;
+    }
+    if (m == WM_SETFOCUS || m == WM_KILLFOCUS)
+        p.redraw();
+    return DefSubclassProc(edit, m, w, l);
+}
+LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    auto p = reinterpret_cast<Panel *>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (m == WM_NCCREATE) {
+        p = new (std::nothrow) Panel;
+        if (!p)
+            return FALSE;
+        p->h = h;
+        p->owner = reinterpret_cast<CREATESTRUCTW *>(l)->hwndParent;
+        SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(p));
+    }
+    if (!p)
+        return DefWindowProcW(h, m, w, l);
+    switch (m) {
+    case WM_CREATE:
+        return p->init() ? 0 : -1;
+    case WM_SIZE:
+        p->layout();
+        return 0;
+    case WM_DPICHANGED:
+        p->setFont();
+        p->layout();
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(h, &ps);
+        p->paint(dc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT:
+        p->paint(reinterpret_cast<HDC>(w));
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_DRAWITEM:
+        p->drawAction(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
+        return TRUE;
+    case WM_CTLCOLOREDIT: {
+        HDC dc = reinterpret_cast<HDC>(w);
+        SetTextColor(dc, RGB(245, 245, 243));
+        SetBkColor(dc, editorBackground);
+        SetDCBrushColor(dc, editorBackground);
+        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+    }
+    case WM_COMMAND:
+        if (LOWORD(w) == Draft && HIWORD(w) == EN_CHANGE)
+            p->changed();
+        if (LOWORD(w) == Add && HIWORD(w) == BN_CLICKED)
+            p->append();
+        if (LOWORD(w) == Close || LOWORD(w) == IDCANCEL)
+            SendMessageW(h, WM_CLOSE, 0, 0);
+        return 0;
+    case WM_MOUSEWHEEL:
+        routeWheel(*p, w, l);
+        return 0;
+    case WM_GESTURE:
+        if (p->pan(l, false))
+            return 0;
+        break;
+    case WM_LBUTTONDOWN:
+        p->startDrag({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        return 0;
+    case WM_MOUSEMOVE:
+        p->drag({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        return 0;
+    case WM_LBUTTONUP:
+    case WM_CANCELMODE:
+        if (GetCapture() == h)
+            ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        p->motion = HTNOWHERE;
+        return 0;
+    case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(w) == h) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(h, &pt);
+            int hit = p->motion == HTNOWHERE ? p->hit(pt) : p->motion;
+            LPCWSTR cursor = IDC_ARROW;
+            if (hit == HTLEFT || hit == HTRIGHT)
+                cursor = IDC_SIZEWE;
+            if (hit == HTTOP || hit == HTBOTTOM)
+                cursor = IDC_SIZENS;
+            if (hit == HTTOPLEFT || hit == HTBOTTOMRIGHT)
+                cursor = IDC_SIZENWSE;
+            if (hit == HTTOPRIGHT || hit == HTBOTTOMLEFT)
+                cursor = IDC_SIZENESW;
+            if (hit == HTCAPTION)
+                cursor = IDC_SIZEALL;
+            SetCursor(LoadCursorW(nullptr, cursor));
+            return TRUE;
+        }
+        break;
+    case WM_CLOSE:
+        ShowWindow(h, SW_HIDE);
+        SetActiveWindow(p->owner);
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        delete p;
+        break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+} // namespace
+bool ProjectionNotes::open(HWND owner, POINT at) {
+    if (!window) {
+        WNDCLASSW c{};
+        c.hInstance = GetModuleHandleW(nullptr);
+        c.lpfnWndProc = panelProc;
+        c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        c.lpszClassName = ClassName;
+        if (!RegisterClassW(&c) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            return false;
+        RECT b = videoBounds(owner);
+        window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, ClassName, L"Заметки",
+                                 WS_POPUP | WS_CLIPCHILDREN, b.left, b.top, 1, 1, owner, nullptr, c.hInstance,
+                                 nullptr);
+        if (!window)
+            return false;
+    }
+    auto &p = *reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    const auto d = GetDpiForWindow(owner);
+    p.x = MulDiv(at.x, 96, d);
+    p.y = MulDiv(at.y, 96, d);
+    p.follow();
+    ShowWindow(window, SW_SHOW);
+    SetActiveWindow(window);
+    SetFocus(p.edit);
+    return true;
+}
+void ProjectionNotes::followOwner() {
+    if (window && IsWindowVisible(window))
+        reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA))->follow();
+}
+void ProjectionNotes::hide() {
+    if (window)
+        ShowWindow(window, SW_HIDE);
+}
+void ProjectionNotes::clear() {
+    if (window) {
+        DestroyWindow(window);
+        window = nullptr;
+    }
+}

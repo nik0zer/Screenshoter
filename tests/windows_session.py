@@ -134,7 +134,28 @@ def scenario(path, env, capture_png=True):
         assert ui.IsWindowVisible(start)
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "first decoded video frame")
+        # Resolve the click target over the live video, including any renderer-owned child windows.
+        ui.ChildWindowFromPointEx.argtypes = [w.HWND, w.POINT, w.UINT]
+        ui.ChildWindowFromPointEx.restype = w.HWND
+        point = w.POINT(260, 145)
+        target = ui.ChildWindowFromPointEx(vw, point, 7)
+        assert target == vw, "renderer intercepted the double click"
+        location = point.y << 16 | point.x
+        message(target, 0x203, 1, location)
+        note = wait(lambda: windows(viewer.pid, "ScreenshoterProjectionNotes"), "notes opened")[0]
+        draft = ui.GetDlgItem(note, 401)
+        value = c.create_unicode_buffer("Проверить подпись на графике")
+        message(draft, 12, 0, c.addressof(value))
+        ui.PostMessageW(draft, 0x100, 13, 1)
+        ui.PostMessageW(draft, 0x101, 13, 0xC0000001)
+        wait(lambda: text(draft) == "", "Enter appended the note")
+        message(draft, 12, 0, c.addressof(value))
+        message(note, 0x10)
+        assert not ui.IsWindowVisible(note)
+        message(vw, 0x203, 1, location)
+        assert ui.IsWindowVisible(note) and text(draft) == value.value
         message(vw, 0x111, 118)  # devices dashboard while streaming
+        assert not ui.IsWindowVisible(note)
         wait(lambda: ui.IsWindowVisible(start) and text(start) == "Вернуться к показу", "devices during projection")
         message(vw, 0x111, 103)
         wait(lambda: ui.IsWindowVisible(stop), "return to running projection")
@@ -154,6 +175,7 @@ def scenario(path, env, capture_png=True):
         assert ui.IsWindowVisible(stop)
         click(stop); click(stop)
         wait(lambda: ui.IsWindowVisible(start) and not ui.IsWindowVisible(cw), "stop and return to connected")
+        wait(lambda: not windows(viewer.pid, "ScreenshoterProjectionNotes"), "notes cleared after stop acknowledgement")
         snapshot()
         client_has_no_windows()
         message(cw, 0x312, 2)  # normal Ctrl+Shift+Z command

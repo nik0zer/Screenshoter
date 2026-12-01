@@ -6,6 +6,7 @@
 #include "control.h"
 #include "projection.hpp"
 #include "stop_button.hpp"
+#include "projection_notes.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -24,6 +25,7 @@ std::string word(std::string &text) {
 struct Application {
     HINSTANCE instance{};
     SupervisorView view;
+    ProjectionNotes notes;
     int candidate = 0;
     HWND window{}, address{}, connect{}, disconnect{}, start{}, video{}, stop{};
     bool (*snapshot)(bool) = nullptr;
@@ -76,6 +78,7 @@ struct Application {
         EnableWindow(start, !busy && !stopping);
     }
     void dashboard() {
+        notes.hide();
         view.inVideo = false;
         ShowWindow(video, SW_HIDE);
         ShowWindow(stop, SW_HIDE);
@@ -93,6 +96,7 @@ struct Application {
         return linked && ControlSend(session, message.data()) != 0;
     }
     void resetMedia() {
+        notes.clear();
         run = 0;
         busy = false;
         startedAt = 0;
@@ -575,6 +579,8 @@ struct Application {
             disconnect = view.disconnect;
             video =
                 widget(L"STATIC", L"", 0, WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_BLACKRECT, 0, 0, 860, 460);
+            // The video renderer owns child windows. Route pointer input on the picture to the supervisor.
+            EnableWindow(video, FALSE);
             stop = view.stop;
         }
         if (!ControlInit(client() ? (synthetic ? 2 : 1) : 0))
@@ -647,6 +653,13 @@ struct Application {
                 return 0;
             }
             break;
+        case WM_LBUTTONDBLCLK:
+            if (!client() && view.inVideo && !notes.open(window, {GET_X_LPARAM(l), GET_Y_LPARAM(l)}))
+                MessageBoxW(window, L"Не удалось открыть заметки.", L"Screenshoter", MB_ICONERROR);
+            return 0;
+        case WM_MOVE:
+            notes.followOwner();
+            break;
         case WM_GETMINMAXINFO:
             if (!client()) {
                 auto *limits = (MINMAXINFO *)l;
@@ -711,6 +724,7 @@ struct Application {
             if (video) {
                 MoveWindow(video, 0, 0, LOWORD(l), HIWORD(l), TRUE);
                 KeepStopOnScreen(window, stop);
+                notes.followOwner();
             }
             return 0;
         case WM_CLOSE:
@@ -721,6 +735,7 @@ struct Application {
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            notes.clear();
             if (borderRequest)
                 borderSettings(BorderCancel, &borderRequest);
             if (tray.cbSize)
@@ -771,6 +786,7 @@ int RunApplication(HINSTANCE instance, int show, bool (*snapshot)(bool)) {
         return 1;
     }
     WNDCLASSW wc{};
+    wc.style = snapshot ? 0 : CS_DBLCLKS;
     wc.lpfnWndProc = wndProc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
@@ -800,6 +816,9 @@ int RunApplication(HINSTANCE instance, int show, bool (*snapshot)(bool)) {
         ShowWindow(h, show);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (app.notes.window && (msg.hwnd == app.notes.window || IsChild(app.notes.window, msg.hwnd)) &&
+            IsDialogMessageW(app.notes.window, &msg))
+            continue;
         if (!snapshot && IsDialogMessageW(h, &msg))
             continue;
         TranslateMessage(&msg);
