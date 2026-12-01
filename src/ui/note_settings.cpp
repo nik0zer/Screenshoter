@@ -1,295 +1,543 @@
 #include "note_presets.hpp"
 #include "note_settings_ids.h"
-#include "supervisor_theme.hpp"
+#include "note_editor_art.hpp"
+#include "note_color_picker.hpp"
 #include <commctrl.h>
-#include <commdlg.h>
 #include <dwmapi.h>
-#include <algorithm>
-#include <array>
+#include <windowsx.h>
+#include <memory>
 
 namespace {
+using namespace noteEditor;
+constexpr float noteWidth = 426, noteHeight = 374;
+struct Model {
+    RectF note;
+    float scale{}, header{}, input{}, bottom{};
+    float headLine() const { return note.Y + scale * header; }
+    float inputLine() const { return note.Y + scale * (noteHeight - 14 - input); }
+};
 struct Dialog {
     NotePresets *library{};
     int index{};
     bool dark{};
-    NotePreset draft;
-    bool editingClient = false;
-    COLORREF custom[16]{};
     HWND h{};
-    void fitToWorkArea() {
-        RECT window{}, client{};
-        GetWindowRect(h, &window);
-        GetClientRect(h, &client);
-        MONITORINFO info{sizeof(info)};
-        if (!GetMonitorInfoW(MonitorFromWindow(GetParent(h), MONITOR_DEFAULTTONEAREST), &info))
-            return;
-        auto work = info.rcWork;
-        int available = work.bottom - work.top;
-        int width = window.right - window.left, height = window.bottom - window.top;
-        if (height <= available)
-            return;
-        int bar = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(h));
-        SetWindowLongPtrW(h, GWL_STYLE, GetWindowLongPtrW(h, GWL_STYLE) | WS_VSCROLL);
-        SetWindowPos(h, nullptr,
-                     std::clamp<LONG>(window.left, work.left, std::max(work.left, work.right - width - bar)),
-                     work.top, width + bar, available, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        RECT page{};
-        GetClientRect(h, &page);
-        SCROLLINFO si{sizeof(si), SIF_RANGE | SIF_PAGE, 0, client.bottom - 1, UINT(page.bottom)};
-        SetScrollInfo(h, SB_VERT, &si, TRUE);
-    }
-    void scroll(int code) {
-        SCROLLINFO si{sizeof(si), SIF_ALL};
-        if (!GetScrollInfo(h, SB_VERT, &si))
-            return;
-        int pos = si.nPos, step = MulDiv(28, GetDpiForWindow(h), 96);
-        switch (code) {
-        case SB_LINEUP:
-            pos -= step;
-            break;
-        case SB_LINEDOWN:
-            pos += step;
-            break;
-        case SB_PAGEUP:
-            pos -= int(si.nPage);
-            break;
-        case SB_PAGEDOWN:
-            pos += int(si.nPage);
-            break;
-        case SB_THUMBTRACK:
-        case SB_THUMBPOSITION:
-            pos = si.nTrackPos;
-            break;
-        case SB_TOP:
-            pos = si.nMin;
-            break;
-        case SB_BOTTOM:
-            pos = si.nMax;
-            break;
-        default:
-            return;
-        }
-        int old = si.nPos;
-        si.nPos = pos;
-        si.fMask = SIF_POS;
-        pos = SetScrollInfo(h, SB_VERT, &si, TRUE);
-        ScrollWindowEx(h, 0, old - pos, nullptr, nullptr, nullptr, nullptr,
-                       SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+    NotePreset draft;
+    bool client = false, preferred = false;
+    int dragging{};
+    float grab{};
+    ULONG_PTR graphics{};
+    HFONT heading{};
+    ~Dialog() {
+        if (heading)
+            DeleteObject(heading);
+        if (graphics)
+            Gdiplus::GdiplusShutdown(graphics);
     }
     const SupervisorColors &colors() const { return dark ? darkColors : lightColors; }
-    void update() {
-        const auto slider = [&](int id) { return int(SendDlgItemMessageW(h, id, TBM_GETPOS, 0, 0)); };
-        draft.viewerOpacity = slider(ID_VIEW_ALPHA);
-        draft.clientOpacity = slider(ID_CLIENT_ALPHA);
-        draft.radius = slider(ID_RADIUS);
-        int header = slider(ID_HEADER), input = slider(ID_INPUT);
-        draft.headerPercent = header ? header + 7 : 0;
-        draft.inputPercent = input ? input + 11 : 0;
-        draft.frame = int(SendDlgItemMessageW(h, ID_FRAME, CB_GETCURSEL, 0, 0));
-        std::wstring labels[] = {std::to_wstring(draft.viewerOpacity) + L" %",
-                                 std::to_wstring(draft.clientOpacity) + L" %",
-                                 std::to_wstring(draft.radius) + L" DIP",
-                                 header ? std::to_wstring(draft.headerPercent) + L" %" : L"Авто",
-                                 input ? std::to_wstring(draft.inputPercent) + L" %" : L"Авто"};
-        for (int i = 0; i < 5; ++i)
-            SetDlgItemTextW(h, ID_VALUE_FIRST + i, labels[i].c_str());
-        InvalidateRect(GetDlgItem(h, ID_PREVIEW), nullptr, FALSE);
+    int px(float x) const { return int(std::lround(x * GetDpiForWindow(h) / 96.f)); }
+    float dip(int x) const { return x * 96.f / GetDpiForWindow(h); }
+    HWND child(int id) const { return GetDlgItem(h, id); }
+    void invalidate(int id) const { InvalidateRect(child(id), nullptr, FALSE); }
+    RECT childRect(HWND c) const {
+        RECT r{};
+        GetWindowRect(c, &r);
+        MapWindowPoints(nullptr, h, reinterpret_cast<POINT *>(&r), 2);
+        return r;
+    }
+    int railEnd() const { return childRect(child(ID_PRESETS)).right + px(8); }
+    Model model() const {
+        RECT r{};
+        GetClientRect(child(ID_PREVIEW), &r);
+        float w = dip(r.right), hgt = dip(r.bottom);
+        float scale = std::max(.01f, std::min((w - 32) / noteWidth, (hgt - 30) / noteHeight));
+        float header = draft.headerHeight(noteHeight), input = draft.inputHeight(noteHeight);
+        float bottom = noteHeight - 26 - input;
+        float actual = (client ? bottom - header : noteHeight) * scale;
+        return {{(w - noteWidth * scale) / 2, (hgt - actual) / 2, noteWidth * scale, actual},
+                scale,
+                header,
+                input,
+                bottom};
+    }
+    void positionGrips() {
+        auto m = model();
+        auto canvas = childRect(child(ID_PREVIEW));
+        const int w = px(34), ht = px(10);
+        for (int id : {ID_HEADER, ID_INPUT}) {
+            HWND grip = child(id);
+            if (client) {
+                ShowWindow(grip, SW_HIDE);
+                continue;
+            }
+            int y = px(id == ID_HEADER ? m.headLine() : m.inputLine());
+            SetWindowPos(grip, HWND_TOP, canvas.left + px(m.note.X + m.note.Width / 2) - w / 2,
+                         canvas.top + y - ht / 2, w, ht, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            HRGN clip = CreateRoundRectRgn(0, 0, w + 1, ht + 1, ht, ht);
+            if (clip && !SetWindowRgn(grip, clip, TRUE))
+                DeleteObject(clip);
+        }
+    }
+    void layoutHint() {
+        std::wstring hint;
+        if (client)
+            hint = L"Так клиент видит отправленное сообщение.";
+        else if (dragging) {
+            auto m = model();
+            hint = L"Заголовок " + std::to_wstring(int(std::lround(m.header * 100 / noteHeight))) +
+                   L" %   ·   Ввод " + std::to_wstring(int(std::lround(m.input * 100 / noteHeight))) + L" %";
+        } else
+            hint = L"Потяните синюю ручку, чтобы изменить высоту.";
+        SetDlgItemTextW(h, ID_HELP_LAYOUT, hint.c_str());
+    }
+    void updateModel() {
+        positionGrips();
+        layoutHint();
+        invalidate(ID_PREVIEW);
+    }
+    void tab(bool showClient) {
+        client = showClient;
+        if (GetCapture() == child(ID_PREVIEW))
+            ReleaseCapture();
+        ShowWindow(child(ID_AUTO_LAYOUT), client ? SW_HIDE : SW_SHOWNA);
+        invalidate(ID_VIEWER_TAB);
+        invalidate(ID_CLIENT_TAB);
+        updateModel();
+    }
+    void readSliders() {
+        draft.viewerOpacity = int(SendDlgItemMessageW(h, ID_VIEW_ALPHA, TBM_GETPOS, 0, 0));
+        draft.clientOpacity = int(SendDlgItemMessageW(h, ID_CLIENT_ALPHA, TBM_GETPOS, 0, 0));
+        draft.radius = int(SendDlgItemMessageW(h, ID_RADIUS, TBM_GETPOS, 0, 0));
+        for (auto id : {ID_VIEW_ALPHA, ID_CLIENT_ALPHA, ID_RADIUS}) {
+            int pos = int(SendDlgItemMessageW(h, id, TBM_GETPOS, 0, 0));
+            SetDlgItemTextW(h, ID_VALUE_FIRST + id - ID_VIEW_ALPHA,
+                            (std::to_wstring(pos) + (id == ID_RADIUS ? L" DIP" : L" %")).c_str());
+            invalidate(id);
+        }
+        invalidate(ID_PREVIEW);
     }
     void select(int next) {
+        if (next < 0 || size_t(next) >= library->all().size())
+            return;
         index = next;
-        draft = library->all().at(index);
-        SendDlgItemMessageW(h, ID_PRESETS, CB_SETCURSEL, index, 0);
-        editingClient = false;
-        SendDlgItemMessageW(h, ID_COLOR_TARGET, CB_SETCURSEL, draft.clientColors ? 1 : 0, 0);
+        draft = library->all()[next];
+        preferred = index == library->preferred();
+        SendDlgItemMessageW(h, ID_PRESETS, LB_SETCURSEL, index, 0);
         SetDlgItemTextW(h, ID_PRESET_NAME, draft.name.c_str());
-        SendDlgItemMessageW(h, ID_FRAME, CB_SETCURSEL, draft.frame, 0);
-        const int pos[] = {draft.viewerOpacity, draft.clientOpacity, draft.radius,
-                           draft.headerPercent ? draft.headerPercent - 7 : 0,
-                           draft.inputPercent ? draft.inputPercent - 11 : 0};
-        for (int i = 0; i < 5; ++i)
-            SendDlgItemMessageW(h, ID_VIEW_ALPHA + i, TBM_SETPOS, TRUE, pos[i]);
-        CheckDlgButton(h, ID_DEFAULT_NOTE, index == library->preferred() ? BST_CHECKED : BST_UNCHECKED);
         SetDlgItemTextW(h, ID_RESULT_NOTE, L"");
-        update();
+        SendDlgItemMessageW(h, ID_VIEW_ALPHA, TBM_SETPOS, TRUE, draft.viewerOpacity);
+        SendDlgItemMessageW(h, ID_CLIENT_ALPHA, TBM_SETPOS, TRUE, draft.clientOpacity);
+        SendDlgItemMessageW(h, ID_RADIUS, TBM_SETPOS, TRUE, draft.radius);
+        readSliders();
+        updateModel();
         RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
     void populate() {
-        SendDlgItemMessageW(h, ID_PRESETS, CB_RESETCONTENT, 0, 0);
-        for (const auto &p : library->all())
-            SendDlgItemMessageW(h, ID_PRESETS, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.name.c_str()));
-    }
-    void selectColors(int target) {
-        editingClient = target == 2;
-        if (!target)
-            draft.clientColors.reset();
-        else if (!draft.clientColors)
-            draft.clientColors = draft.colors;
-        for (int id = ID_BG_COLOR; id <= ID_TEXT_COLOR; ++id)
-            InvalidateRect(GetDlgItem(h, id), nullptr, FALSE);
-        update();
-    }
-    const NoteColors &swatches() const { return editingClient ? draft.publishedColors() : draft.colors; }
-    void choose(int id) {
-        CHOOSECOLORW choice{sizeof(choice)};
-        choice.hwndOwner = h;
-        auto &colors = editingClient ? *draft.clientColors : draft.colors;
-        auto &swatch = id == ID_BG_COLOR     ? colors.background
-                       : id == ID_TEXT_COLOR ? colors.text
-                                             : colors.bubble;
-        choice.rgbResult = gdiColor(swatch);
-        choice.lpCustColors = custom;
-        choice.Flags = CC_FULLOPEN | CC_RGBINIT;
-        if (ChooseColorW(&choice)) {
-            swatch = gdiColor(choice.rgbResult);
-            InvalidateRect(GetDlgItem(h, id), nullptr, FALSE);
-            update();
-        }
+        HWND list = child(ID_PRESETS);
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for (auto &p : library->all())
+            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.name.c_str()));
     }
     void save(bool copy) {
         wchar_t name[25]{};
         GetDlgItemTextW(h, ID_PRESET_NAME, name, 25);
         draft.name = name;
         std::wstring status;
-        if (library->save(index, draft, copy, IsDlgButtonChecked(h, ID_DEFAULT_NOTE) == BST_CHECKED,
-                          status)) {
+        if (library->save(index, draft, copy, preferred, status)) {
             populate();
             select(index);
             SendMessageW(GetParent(h), PresetSaved, index, 0);
-            status = L"Сохранено · " + library->all()[index].name;
+            status = L"Сохранено · " + draft.name;
         }
         SetDlgItemTextW(h, ID_RESULT_NOTE, status.c_str());
     }
-};
-void fill(HDC dc, RECT r, unsigned rgb, int rad = 0) {
-    auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    SetDCBrushColor(dc, gdiColor(rgb));
-    if (rad)
-        RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad * 2, rad * 2);
-    else
-        FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    SelectObject(dc, pen);
-    SelectObject(dc, brush);
-}
-void caption(HDC dc, const wchar_t *s, RECT r, unsigned rgb, UINT align = DT_LEFT) {
-    SetTextColor(dc, gdiColor(rgb));
-    SetBkMode(dc, TRANSPARENT);
-    DrawTextW(dc, s, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align);
-}
-unsigned blend(unsigned color, unsigned base, int pct) {
-    unsigned out = 0;
-    for (int shift : {0, 8, 16})
-        out |= unsigned(MulDiv((color >> shift & 255) * pct + (base >> shift & 255) * (100 - pct), 1, 100))
-               << shift;
-    return out;
-}
-void preview(const Dialog &d, HDC dc, RECT r) {
-    const auto &p = d.draft;
-    const auto &frame = (p.frame == 2 || (!p.frame && d.dark)) ? darkColors : lightColors;
-    int width = r.right - r.left, height = r.bottom - r.top, pad = width / 24;
-    fill(dc, r, d.colors().sidebar, pad);
-    int line = height / 10, x = r.left + pad, w = width - 2 * pad, y = r.top + pad;
-    caption(dc, L"У супервайзера", {x, y, x + w, y + line}, d.colors().ink);
-    y += line;
-    int ph = height * 42 / 100;
-    int top = std::max(3, int(ph * p.headerHeight(374) / 374)), input = int(ph * p.inputHeight(374) / 374);
-    int area = ph - top - input - 2 * pad / 3;
-    int rad = MulDiv(p.radius, w, 426);
-    // Give each sample both a bright and dark backdrop so opacity is visible in either app theme.
-    auto sample = [&](bool viewer, int ny, unsigned backdrop) {
-        const auto &colors = viewer ? p.colors : p.publishedColors();
-        int alpha = viewer ? p.viewerOpacity : p.clientOpacity;
-        int nh = viewer ? ph : area;
-        fill(dc, {x, ny, x + w, ny + nh}, backdrop);
-        int edge = std::max(2, pad / 3);
-        if (viewer) {
-            fill(dc, {x + edge, ny + edge, x + w - edge, ny + ph - edge}, blend(frame.field, backdrop, alpha),
-                 rad);
-            fill(dc, {x + pad, ny + top / 2, x + w / 3, ny + top / 2 + 2},
-                 blend(frame.muted, backdrop, alpha));
-            fill(dc, {x + pad, ny + ph - input, x + w - pad, ny + ph - pad / 2},
-                 blend(frame.selection, backdrop, alpha), pad / 2);
-            ny += top;
-        }
-        nh = area;
-
-        fill(dc, {x + edge, ny + edge, x + w - edge, ny + nh - edge},
-             blend(colors.background, backdrop, alpha), rad);
-        RECT bubble{x + 2 * pad, ny + pad / 2, x + w - pad, ny + nh - pad / 2};
-        fill(dc, bubble, blend(colors.bubble, backdrop, alpha), pad / 2);
-        caption(dc, L"Пример подсказки", bubble, blend(colors.text, backdrop, alpha), DT_CENTER);
-    };
-    auto bothBackdrops = [&](bool viewer, int ny) {
-        for (int side = 0; side < 2; ++side) {
-            int state = SaveDC(dc);
-            IntersectClipRect(dc, x + w * side / 2, ny, x + w * (side + 1) / 2, ny + (viewer ? ph : area));
-            sample(viewer, ny, side ? 0x344354 : 0xCFD7DF);
-            RestoreDC(dc, state);
-        }
-    };
-    bothBackdrops(true, y);
-    y += ph + pad;
-    caption(dc, L"У клиента", {x, y, x + w, y + line}, d.colors().ink);
-    bothBackdrops(false, y + line);
-}
-void paintControl(const Dialog &d, const DRAWITEMSTRUCT &i) {
-    auto dc = i.hDC;
-    auto r = i.rcItem;
-    int saved = SaveDC(dc);
-    SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(d.h, WM_GETFONT, 0, 0)));
-    if (i.CtlID == ID_PREVIEW)
-        preview(d, dc, r);
-    else if (i.CtlID == ID_SAVE_NOTE || i.CtlID == ID_COPY_NOTE || i.CtlID == IDCANCEL) {
-        const auto &c = d.colors();
-        bool primary = i.CtlID == ID_SAVE_NOTE;
-        bool down = i.itemState & ODS_SELECTED;
-        int radius = (r.bottom - r.top) / 6;
-        fill(dc, r, c.paper);
-        fill(dc, r, primary ? c.accent : c.line, radius);
-        InflateRect(&r, -1, -1);
-        fill(dc, r, primary ? (down ? c.accentDown : c.accent) : (down ? c.down : c.field), radius);
-        wchar_t label[32]{};
-        GetWindowTextW(i.hwndItem, label, 32);
-        caption(dc, label, r, primary ? c.onAccent : c.ink, DT_CENTER);
-        if (i.itemState & ODS_FOCUS) {
-            InflateRect(&r, -3, -3);
-            DrawFocusRect(dc, &r);
-        }
-    } else {
-        const auto &c = d.colors();
-        int inset = (r.bottom - r.top) / 5;
-        fill(dc, r, c.paper);
-        fill(dc, r, (i.itemState & ODS_SELECTED) ? c.down : c.field, inset);
-        RECT sw{inset, inset, r.bottom - inset, r.bottom - inset};
-        fill(dc, sw, c.fieldBorder, inset / 2);
-        InflateRect(&sw, -1, -1);
-        unsigned rgb = i.CtlID == ID_BG_COLOR     ? d.swatches().background
-                       : i.CtlID == ID_TEXT_COLOR ? d.swatches().text
-                                                  : d.swatches().bubble;
-        fill(dc, sw, rgb, inset / 2);
-        wchar_t label[16]{};
-        GetWindowTextW(i.hwndItem, label, 16);
-        r.left = sw.right + inset;
-        caption(dc, label, r, c.ink);
-        if (i.itemState & ODS_FOCUS)
-            DrawFocusRect(dc, &i.rcItem);
+    unsigned &swatch(int id) {
+        return id == ID_BG_COLOR     ? draft.colors.background
+               : id == ID_TEXT_COLOR ? draft.colors.text
+                                     : draft.colors.bubble;
     }
-    RestoreDC(dc, saved);
+    void choose(int id) {
+        const wchar_t *title = id == ID_BG_COLOR     ? L"Цвет фона"
+                               : id == ID_TEXT_COLOR ? L"Цвет текста"
+                                                     : L"Цвет сообщения";
+        PickNoteColor(h, title, swatch(id), dark, [&](unsigned rgb) {
+            swatch(id) = rgb;
+            invalidate(id);
+            invalidate(ID_PREVIEW);
+        });
+    }
+    void changeBoundary(int id, int percent) {
+        if (id == ID_HEADER)
+            draft.headerPercent = percent ? std::clamp(percent, 8, 28) : 0;
+        else
+            draft.inputPercent = percent ? std::clamp(percent, 12, 45) : 0;
+        updateModel();
+    }
+    void dragTo(float y) {
+        auto m = model();
+        float source = (y - grab - m.note.Y) / m.scale;
+        float amount = dragging == ID_HEADER ? source : noteHeight - 14 - source;
+        changeBoundary(dragging, int(std::lround(100 * amount / noteHeight)));
+    }
+    void background(HDC dc) const {
+        RECT r{};
+        GetClientRect(h, &r);
+        auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        auto fill = [&](RECT box, unsigned rgb) {
+            SetDCBrushColor(dc, gdiColor(rgb));
+            FillRect(dc, &box, brush);
+        };
+        auto c = colors();
+        fill(r, c.paper);
+        int rail = railEnd();
+        fill({0, 0, rail, r.bottom}, c.sidebar);
+        fill({rail, 0, rail + 1, r.bottom}, c.line);
+        const auto footer = childRect(child(ID_SAVE_NOTE));
+        int y = footer.top - px(9);
+        fill({rail + px(14), y, r.right - px(14), y + 1}, c.line);
+        auto name = childRect(child(ID_PRESET_NAME));
+        InflateRect(&name, px(3), px(3));
+        fill(name, c.field);
+        SetDCBrushColor(dc, gdiColor(GetFocus() == child(ID_PRESET_NAME) ? c.accent : c.line));
+        FrameRect(dc, &name, brush);
+    }
+    void drawModel(Art &a) const {
+        const auto &c = colors();
+        a.box({0, 0, a.w, a.h}, c.paper);
+        auto bounds = RectF(1, 1, a.w - 2, a.h - 2);
+        a.box(bounds, dark ? 0x354858 : 0xB0BEC8, 10);
+        // Visible through the translucent note, the dots give the handles a spatial reference.
+        for (float y = 12; y < a.h - 8; y += 16)
+            for (float x = 12; x < a.w - 8; x += 16)
+                a.box({x, y, 1.8f, 1.8f}, dark ? 0x9BAAB5 : 0x687D90, 0.9f, 145);
+        auto m = model();
+        const auto &n = draft.colors;
+        const auto &f = (draft.frame == 2 || (!draft.frame && dark)) ? darkColors : lightColors;
+        float hh = client ? m.bottom - m.header : noteHeight;
+        int rw = std::max(1, px(m.note.Width)), rh = std::max(1, px(m.note.Height));
+        Gdiplus::Bitmap layer(rw, rh, PixelFormat32bppPARGB);
+        {
+            Art note(&layer, noteWidth, hh);
+            note.box({0, 0, noteWidth, hh}, client ? n.background : f.paper, float(draft.radius));
+            float y = client ? 0 : m.header;
+            if (!client) {
+                note.text(L"Заметки", {20, 0, 120, m.header}, f.ink, 17, true);
+                note.text(draft.name, {147, 0, 220, m.header}, f.muted, 14, false,
+                          Gdiplus::StringAlignmentFar);
+                float mid = m.header / 2;
+                note.line(396, mid - 4, 404, mid + 4, f.muted, 1.8f);
+                note.line(404, mid - 4, 396, mid + 4, f.muted, 1.8f);
+                note.box({0, y, noteWidth, m.bottom - m.header}, n.background);
+            }
+            float bh = std::min(40.f, m.bottom - m.header - 12);
+            auto bubble = RectF(noteWidth - 244, y + 9, 224, bh);
+            note.box(bubble, n.bubble, 10);
+            note.text(L"Покажите следующий слайд", inset(bubble, 3), n.text, 15, false,
+                      Gdiplus::StringAlignmentCenter);
+            if (!client) {
+                auto input = RectF(13, noteHeight - 14 - m.input, noteWidth - 26, m.input);
+                note.box(input, f.field, 13);
+                note.border(input, f.fieldBorder, 13);
+                note.text(L"Напишите заметку…", {input.X + 13, input.Y + 5, 267, 28}, f.muted, 15);
+                float cx = input.GetRight() - 25, cy = input.Y + input.Height / 2;
+                note.box({cx - 12, cy - 12, 24, 24}, f.accent, 12);
+                note.line(cx, cy + 5, cx, cy - 5, f.onAccent, 1.6f);
+                note.line(cx, cy - 5, cx - 4, cy - 1, f.onAccent, 1.6f);
+                note.line(cx, cy - 5, cx + 4, cy - 1, f.onAccent, 1.6f);
+            }
+        }
+        Gdiplus::ColorMatrix matrix{};
+        for (int i = 0; i < 5; ++i)
+            matrix.m[i][i] = 1;
+        matrix.m[3][3] = (client ? draft.clientOpacity : draft.viewerOpacity) / 100.f;
+        Gdiplus::ImageAttributes attr;
+        attr.SetColorMatrix(&matrix);
+        a.g.DrawImage(&layer, m.note, 0, 0, float(rw), float(rh), Gdiplus::UnitPixel, &attr);
+        if (!client) {
+            for (float y : {m.headLine(), m.inputLine()}) {
+                a.line(m.note.X + 7, y, m.note.GetRight() - 7, y, c.accent, 1.3f, 205);
+                float mid = m.note.X + m.note.Width / 2;
+                a.box({mid - 17, y - 5, 34, 10}, c.accent, 5);
+                for (float dx : {-4.f, 0.f, 4.f})
+                    a.line(mid + dx, y - 2, mid + dx, y + 2, c.onAccent, 1.2f);
+            }
+        }
+        a.border(bounds, c.line, 10);
+    }
+    void item(const DRAWITEMSTRUCT &i) {
+        if (i.CtlID == ID_PRESETS && i.itemID == UINT(-1))
+            return;
+        Art a(i.hDC, i.rcItem, h);
+        const auto &c = colors();
+        auto r = RectF(0, 0, a.w, a.h);
+        int id = i.CtlID;
+        if (id == ID_PREVIEW) {
+            drawModel(a);
+            return;
+        }
+        if (id == ID_HEADER || id == ID_INPUT) {
+            a.box(r, (dragging == id || GetFocus() == i.hwndItem) ? c.onAccent : c.accent, 5);
+            for (float dx : {-4.f, 0.f, 4.f})
+                a.line(a.w / 2 + dx, 3, a.w / 2 + dx, a.h - 3,
+                       (dragging == id || GetFocus() == i.hwndItem) ? c.accent : c.onAccent, 1.3f);
+            return;
+        }
+        if (id == ID_PRESETS && i.itemID < library->all().size()) {
+            const auto &p = library->all()[i.itemID];
+            bool sel = i.itemState & ODS_SELECTED;
+            a.box(r, c.sidebar);
+            if (sel)
+                a.box(inset(r, 1), c.selection, 6);
+            a.box({8, a.h / 2 - 6, 12, 12}, p.colors.background, 4);
+            a.border({8, a.h / 2 - 6, 12, 12}, c.fieldBorder, 4);
+            a.text(p.name, {26, 0, a.w - 30, a.h}, sel ? c.ink : c.muted, 14, sel);
+            if (i.itemState & ODS_FOCUS)
+                a.border(inset(r, 2), c.accent, 5);
+            return;
+        }
+        if (id >= ID_BG_COLOR && id <= ID_TEXT_COLOR) {
+            bool focus = i.itemState & ODS_FOCUS;
+            a.box(r, c.paper);
+            a.box(inset(r, 1), c.field, 6);
+            a.border(inset(r, 1), focus ? c.accent : c.line, 6);
+            auto rgb = swatch(id);
+            a.box({9, a.h / 2 - 7, 14, 14}, rgb, 4);
+            a.border({9, a.h / 2 - 7, 14, 14}, c.fieldBorder, 4);
+            wchar_t label[32]{};
+            GetWindowTextW(i.hwndItem, label, 32);
+            a.text(label, {30, 0, a.w - 102, a.h}, c.ink);
+            a.text(hex(rgb), {a.w - 78, 0, 69, a.h}, c.muted, 12, false, Gdiplus::StringAlignmentFar);
+            return;
+        }
+        if (id == ID_DEFAULT_NOTE) {
+            a.box(r, c.sidebar);
+            auto check = RectF(3, a.h / 2 - 7, 14, 14);
+            a.box(check, preferred ? c.accent : c.field, 4);
+            a.border(check, preferred ? c.accent : c.fieldBorder, 4);
+            if (preferred) {
+                a.line(6, a.h / 2, 9, a.h / 2 + 3, c.onAccent, 1.6f);
+                a.line(9, a.h / 2 + 3, 14, a.h / 2 - 3, c.onAccent, 1.6f);
+            }
+            a.text(L"Для новых заметок", {21, 0, a.w - 21, a.h}, c.ink, 12);
+            if (i.itemState & ODS_FOCUS)
+                a.border(inset(r, 1), c.accent, 4);
+            return;
+        }
+        bool active = (id == ID_VIEWER_TAB && !client) || (id == ID_CLIENT_TAB && client) ||
+                      (id >= ID_FRAME_AUTO && id <= ID_FRAME_DARK && draft.frame == id - ID_FRAME_AUTO);
+        bool save = id == ID_SAVE_NOTE, copy = id == ID_COPY_NOTE;
+        button(a, c, i, c.paper,
+               save     ? c.accent
+               : active ? c.selection
+               : copy   ? c.field
+                        : c.paper,
+               save     ? c.onAccent
+               : active ? c.accent
+                        : c.muted,
+               copy);
+    }
+    void fitToWorkArea() {
+        RECT window{}, page{};
+        GetWindowRect(h, &window);
+        GetClientRect(h, &page);
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(MonitorFromWindow(GetParent(h), MONITOR_DEFAULTTONEAREST), &info))
+            return;
+        int available = info.rcWork.bottom - info.rcWork.top;
+        int width = window.right - window.left, height = window.bottom - window.top;
+        if (height <= available)
+            return;
+        int bar = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(h));
+        SetWindowLongPtrW(h, GWL_STYLE, GetWindowLongPtrW(h, GWL_STYLE) | WS_VSCROLL);
+        SetWindowPos(h, nullptr,
+                     std::clamp<LONG>(window.left, info.rcWork.left,
+                                      std::max(info.rcWork.left, info.rcWork.right - width - bar)),
+                     info.rcWork.top, width + bar, available,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        RECT visible{};
+        GetClientRect(h, &visible);
+        SCROLLINFO si{sizeof(si), SIF_RANGE | SIF_PAGE, 0, page.bottom - 1, UINT(visible.bottom)};
+        SetScrollInfo(h, SB_VERT, &si, TRUE);
+    }
+    void scroll(int code) {
+        SCROLLINFO si{sizeof(si), SIF_ALL};
+        if (!GetScrollInfo(h, SB_VERT, &si))
+            return;
+        int old = si.nPos;
+        switch (code) {
+        case SB_LINEUP:
+            si.nPos -= px(26);
+            break;
+        case SB_LINEDOWN:
+            si.nPos += px(26);
+            break;
+        case SB_PAGEUP:
+            si.nPos -= si.nPage;
+            break;
+        case SB_PAGEDOWN:
+            si.nPos += si.nPage;
+            break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION:
+            si.nPos = si.nTrackPos;
+            break;
+        case SB_TOP:
+            si.nPos = si.nMin;
+            break;
+        case SB_BOTTOM:
+            si.nPos = si.nMax;
+            break;
+        default:
+            return;
+        }
+        si.fMask = SIF_POS;
+        int now = SetScrollInfo(h, SB_VERT, &si, TRUE);
+        ScrollWindowEx(h, 0, old - now, nullptr, nullptr, nullptr, nullptr,
+                       SW_SCROLLCHILDREN | SW_ERASE | SW_INVALIDATE);
+    }
+};
+LRESULT CALLBACK modelInput(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    auto &d = *reinterpret_cast<Dialog *>(data);
+    int id = GetDlgCtrlID(h);
+    HWND canvas = d.child(ID_PREVIEW);
+    auto point = [&] {
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        MapWindowPoints(h, canvas, &p, 1);
+        return p;
+    };
+    auto hit = [&](POINT p) {
+        if (d.client)
+            return 0;
+        auto m = d.model();
+        float x = d.dip(p.x), y = d.dip(p.y);
+        if (x < m.note.X || x > m.note.GetRight())
+            return 0;
+        if (std::abs(y - m.headLine()) <= 7)
+            return ID_HEADER;
+        return std::abs(y - m.inputLine()) <= 7 ? ID_INPUT : 0;
+    };
+    switch (msg) {
+    case WM_SETCURSOR: {
+        POINT p{};
+        GetCursorPos(&p);
+        ScreenToClient(canvas, &p);
+        if (id != ID_PREVIEW || hit(p) || d.dragging) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: {
+        auto p = point();
+        int handle = id == ID_PREVIEW ? hit(p) : id;
+        if (!handle)
+            return 0;
+        auto m = d.model();
+        d.dragging = handle;
+        d.grab = d.dip(p.y) - (handle == ID_HEADER ? m.headLine() : m.inputLine());
+        SetFocus(d.child(handle));
+        SetCapture(canvas);
+        d.layoutHint();
+        d.invalidate(handle);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONUP:
+        if (d.dragging && GetCapture() == canvas) {
+            d.dragTo(d.dip(point().y));
+            if (msg == WM_LBUTTONUP)
+                ReleaseCapture();
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        if (h == canvas) {
+            d.dragging = 0;
+            d.layoutHint();
+            d.invalidate(ID_HEADER);
+            d.invalidate(ID_INPUT);
+        }
+        break;
+    case WM_GETDLGCODE:
+        if (id != ID_PREVIEW)
+            return DefSubclassProc(h, msg, w, l) | DLGC_WANTARROWS;
+        break;
+    case WM_KEYDOWN:
+        if (id != ID_PREVIEW && (w == VK_UP || w == VK_DOWN || w == VK_HOME)) {
+            auto m = d.model();
+            int percent = int(std::lround((id == ID_HEADER ? m.header : m.input) * 100 / noteHeight));
+            int step = (GetKeyState(VK_SHIFT) < 0 ? 5 : 1) * (id == ID_HEADER ? 1 : -1);
+            d.changeBoundary(id, w == VK_HOME ? 0 : percent + (w == VK_UP ? -step : step));
+            return 0;
+        }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        d.layoutHint();
+        InvalidateRect(h, nullptr, FALSE);
+        break;
+    }
+    return DefSubclassProc(h, msg, w, l);
+}
+LRESULT CALLBACK sliderInput(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    auto &d = *reinterpret_cast<Dialog *>(data);
+    if (msg == WM_ERASEBKGND)
+        return 1;
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        PAINTSTRUCT ps{};
+        HDC dc = msg == WM_PAINT ? BeginPaint(h, &ps) : reinterpret_cast<HDC>(w);
+        RECT r{}, thumb{};
+        GetClientRect(h, &r);
+        SendMessageW(h, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+        {
+            Art a(dc, r, h);
+            const auto &c = d.colors();
+            a.box({0, 0, a.w, a.h}, c.paper);
+            float x = d.dip(thumb.left + thumb.right) / 2, y = a.h / 2, rad = std::min(5.f, y - 1);
+            a.box({4, y - 1.6f, a.w - 8, 3.2f}, c.line, 1.6f);
+            a.box({4, y - 1.6f, std::max(0.f, x - 4), 3.2f}, c.accent, 1.6f);
+            a.box({x - rad, y - rad, 2 * rad, 2 * rad}, c.accent, rad);
+            if (GetFocus() == h) {
+                float outer = rad + 2;
+                a.border({x - outer, y - outer, 2 * outer, 2 * outer}, c.accent, outer);
+            }
+        }
+        if (msg == WM_PAINT)
+            EndPaint(h, &ps);
+        return 0;
+    }
+    LRESULT result = DefSubclassProc(h, msg, w, l);
+    if ((msg == WM_MOUSEMOVE && (w & MK_LBUTTON)) || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+        msg == WM_KEYDOWN || msg == TBM_SETPOS || msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
+        InvalidateRect(h, nullptr, FALSE);
+    return result;
 }
 INT_PTR CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
-    auto d = reinterpret_cast<Dialog *>(GetWindowLongPtrW(h, DWLP_USER));
+    auto *d = reinterpret_cast<Dialog *>(GetWindowLongPtrW(h, DWLP_USER));
     if (msg == WM_INITDIALOG) {
         d = new Dialog(*reinterpret_cast<Dialog *>(l));
         d->h = h;
         SetWindowLongPtrW(h, DWLP_USER, reinterpret_cast<LONG_PTR>(d));
+        Gdiplus::GdiplusStartupInput input;
+        if (Gdiplus::GdiplusStartup(&d->graphics, &input, nullptr) != Gdiplus::Ok) {
+            DestroyWindow(h);
+            return FALSE;
+        }
+        LOGFONTW lf{};
+        GetObjectW(reinterpret_cast<HFONT>(SendMessageW(h, WM_GETFONT, 0, 0)), sizeof(lf), &lf);
+        lf.lfHeight = -d->px(17);
+        lf.lfWeight = FW_SEMIBOLD;
+        d->heading = CreateFontIndirectW(&lf);
+        for (int id : {ID_MODEL_TITLE, ID_LIBRARY_TITLE, ID_COLORS_TITLE})
+            SendDlgItemMessageW(h, id, WM_SETFONT, reinterpret_cast<WPARAM>(d->heading), FALSE);
         SendDlgItemMessageW(h, ID_PRESET_NAME, EM_SETLIMITTEXT, 24, 0);
-        for (auto label : {L"Оба экрана", L"Только супервайзер", L"Только клиент"})
-            SendDlgItemMessageW(h, ID_COLOR_TARGET, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
-        for (auto s : {L"Как в супервайзере", L"Светлое", L"Тёмное"})
-            SendDlgItemMessageW(h, ID_FRAME, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-        std::array<int, 5> lo{20, 20, 0, 0, 0}, hi{100, 100, 56, 21, 34};
-        for (int i = 0; i < 5; ++i)
-            SendDlgItemMessageW(h, ID_VIEW_ALPHA + i, TBM_SETRANGE, FALSE, MAKELPARAM(lo[i], hi[i]));
+        SendDlgItemMessageW(h, ID_PRESETS, LB_SETITEMHEIGHT, 0, d->px(34));
+        for (int id : {ID_VIEW_ALPHA, ID_CLIENT_ALPHA, ID_RADIUS}) {
+            SendDlgItemMessageW(h, id, TBM_SETRANGE, FALSE,
+                                id == ID_RADIUS ? MAKELPARAM(0, 56) : MAKELPARAM(20, 100));
+            SetWindowSubclass(d->child(id), sliderInput, 1, reinterpret_cast<DWORD_PTR>(d));
+        }
+        for (int id : {ID_HEADER, ID_INPUT, ID_PREVIEW})
+            SetWindowSubclass(d->child(id), modelInput, 1, reinterpret_cast<DWORD_PTR>(d));
         d->fitToWorkArea();
         d->populate();
         d->select(d->index);
@@ -299,6 +547,17 @@ INT_PTR CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (!d)
         return FALSE;
     switch (msg) {
+    case WM_ERASEBKGND:
+    case WM_PRINTCLIENT:
+        d->background(reinterpret_cast<HDC>(w));
+        return TRUE;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        auto dc = BeginPaint(h, &ps);
+        d->background(dc);
+        EndPaint(h, &ps);
+        return TRUE;
+    }
     case WM_VSCROLL:
         if (!l) {
             d->scroll(LOWORD(w));
@@ -311,68 +570,55 @@ INT_PTR CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             return TRUE;
         }
         break;
-    case WM_NOTIFY: {
-        const auto *cd = reinterpret_cast<NMCUSTOMDRAW *>(l);
-        if (cd->hdr.code != NM_CUSTOMDRAW || cd->hdr.idFrom < ID_VIEW_ALPHA || cd->hdr.idFrom > ID_INPUT)
-            break;
-        if (cd->dwDrawStage == CDDS_PREPAINT) {
-            SetWindowLongPtrW(h, DWLP_MSGRESULT, CDRF_NOTIFYITEMDRAW);
+    case WM_HSCROLL:
+        d->readSliders();
+        return TRUE;
+    case WM_MEASUREITEM:
+        if (reinterpret_cast<MEASUREITEMSTRUCT *>(l)->CtlID == ID_PRESETS) {
+            reinterpret_cast<MEASUREITEMSTRUCT *>(l)->itemHeight = d->px(34);
             return TRUE;
         }
-        if (cd->dwDrawStage != CDDS_ITEMPREPAINT)
-            break;
-        RECT rc = cd->rc;
-        const auto &c = d->colors();
-        if (cd->dwItemSpec == TBCD_CHANNEL) {
-            RECT thumb{};
-            SendMessageW(cd->hdr.hwndFrom, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
-            int y = (thumb.top + thumb.bottom) / 2, end = (thumb.left + thumb.right) / 2;
-            int edge = std::max(1, int((thumb.bottom - thumb.top) / 12));
-            fill(cd->hdc, {rc.left, y - edge, rc.right, y + edge}, c.line, edge);
-            fill(cd->hdc, {rc.left, y - edge, end, y + edge}, c.accent, edge);
-        } else if (cd->dwItemSpec == TBCD_THUMB) {
-            int rad = (rc.right - rc.left) / 2;
-            fill(cd->hdc, rc, c.accent, rad);
-        } else
-            break;
-        SetWindowLongPtrW(h, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
-        return TRUE;
-    }
-    case WM_HSCROLL:
-        d->update();
-        return TRUE;
+        break;
     case WM_DRAWITEM:
-        paintControl(*d, *reinterpret_cast<DRAWITEMSTRUCT *>(l));
+        d->item(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
         return TRUE;
-    case WM_CTLCOLORDLG:
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLORBTN: {
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLOREDIT: {
         const auto &c = d->colors();
-        HDC dc = reinterpret_cast<HDC>(w);
-        auto bg = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX ? c.field : c.paper;
-        SetBkColor(dc, gdiColor(bg));
-        SetTextColor(dc, gdiColor(c.ink));
-        SetDCBrushColor(dc, gdiColor(bg));
-        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+        bool rail = l && reinterpret_cast<HWND>(l) != h &&
+                    d->childRect(reinterpret_cast<HWND>(l)).left < d->railEnd();
+        return controlBrush(w, msg == WM_CTLCOLOREDIT ? c.field : rail ? c.sidebar : c.paper, c.ink);
     }
     case WM_COMMAND: {
-        int id = LOWORD(w);
-        if (id == IDCANCEL)
+        int id = LOWORD(w), code = HIWORD(w);
+        if (id == IDCANCEL) {
             DestroyWindow(h);
-        else if (id == ID_PRESETS && HIWORD(w) == CBN_SELCHANGE) {
-            int n = int(SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0));
-            if (n >= 0)
-                d->select(n);
-        } else if (id == ID_COLOR_TARGET && HIWORD(w) == CBN_SELCHANGE)
-            d->selectColors(int(SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0)));
-        else if (id == ID_FRAME && HIWORD(w) == CBN_SELCHANGE)
-            d->update();
-        else if (id >= ID_BG_COLOR && id <= ID_TEXT_COLOR)
+            return TRUE;
+        }
+        if (id == ID_PRESETS && code == LBN_SELCHANGE)
+            d->select(int(SendDlgItemMessageW(h, id, LB_GETCURSEL, 0, 0)));
+        else if (id == ID_VIEWER_TAB || id == ID_CLIENT_TAB)
+            d->tab(id == ID_CLIENT_TAB);
+        else if (id >= ID_FRAME_AUTO && id <= ID_FRAME_DARK) {
+            d->draft.frame = id - ID_FRAME_AUTO;
+            for (int i = ID_FRAME_AUTO; i <= ID_FRAME_DARK; ++i)
+                d->invalidate(i);
+            d->invalidate(ID_PREVIEW);
+        } else if (id == ID_AUTO_LAYOUT) {
+            d->draft.headerPercent = 0;
+            d->draft.inputPercent = 0;
+            d->updateModel();
+        } else if (id == ID_DEFAULT_NOTE) {
+            d->preferred = !d->preferred;
+            d->invalidate(id);
+        } else if (id >= ID_BG_COLOR && id <= ID_TEXT_COLOR)
             d->choose(id);
         else if (id == ID_SAVE_NOTE || id == ID_COPY_NOTE || id == IDOK)
             d->save(id == ID_COPY_NOTE);
+        else if (id == ID_PRESET_NAME && (code == EN_KILLFOCUS || code == EN_SETFOCUS))
+            InvalidateRect(h, nullptr, FALSE);
         else
             return FALSE;
         return TRUE;

@@ -1,7 +1,6 @@
 #pragma once
 #include <windows.h>
 #include <string>
-#include <optional>
 #include <vector>
 
 constexpr UINT PresetSaved = WM_APP + 31, SettingsClosed = WM_APP + 32, EditNotePreset = WM_APP + 33;
@@ -16,8 +15,6 @@ struct NotePreset {
     int viewerOpacity = 63, clientOpacity = 63, radius = 24;
     int headerPercent = 0, inputPercent = 0; // Zero preserves the original automatic sizing.
     int frame = 0;                           // Follow the supervisor theme, light, dark.
-    std::optional<NoteColors> clientColors;
-    const NoteColors &publishedColors() const { return clientColors ? *clientColors : colors; }
     float headerHeight(float height) const;
     float inputHeight(float height) const;
 };

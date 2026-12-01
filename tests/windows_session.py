@@ -197,18 +197,57 @@ def scenario(path, env, capture_png=True):
         choice = ui.GetDlgItem(note, 404)
         select_option(note, 404, 3)  # Оформление…
         settings = wait(lambda: windows(viewer.pid, "#32770"), "preset editor")[0]
-        select_option(settings, 721, 1)
-        select_option(settings, 755, 2)  # Independent client colors
-        ui.PostMessageW(ui.GetDlgItem(settings, 723), 0xF5, 0, 0)
-        color = wait(lambda: next((h for h in windows(viewer.pid, "#32770")
-                                   if h != settings and ui.GetDlgItem(h, 706)), None), "Windows color picker")
-        for field, component in ((706, "30"), (707, "68"), (708, "90")):
-            number = c.create_unicode_buffer(component)
-            message(ui.GetDlgItem(color, field), 12, 0, c.addressof(number))
+        def select_preset(index):
+            control = ui.GetDlgItem(settings, 721)
+            message(control, 0x186, index)  # LB_SETCURSEL
+            message(settings, 0x111, 721 | (1 << 16), control)
+        def open_color():
+            ui.PostMessageW(ui.GetDlgItem(settings, 723), 0xF5, 0, 0)
+            return wait(lambda: next((h for h in windows(viewer.pid, "#32770")
+                                      if h != settings and ui.IsWindowVisible(h) and ui.GetDlgItem(h, 773)), None), "color editor")
+        def set_text(h, value):
+            data = c.create_unicode_buffer(value)
+            message(h, 12, 0, c.addressof(data))
+
+        select_preset(1)
+        color = open_color()
+        set_text(ui.GetDlgItem(color, 773), "#FF0000")
+        message(ui.GetDlgItem(color, 2), 0xF5)
+        wait(lambda: not ui.IsWindow(color), "picker closed after cancel")
+        color = open_color()
+        assert text(ui.GetDlgItem(color, 773)) == "#F4F3EF", ("cancel must restore the original color", text(ui.GetDlgItem(color,773)))
+        set_text(ui.GetDlgItem(color, 773), "#xx")
+        assert not ui.IsWindowEnabled(ui.GetDlgItem(color, 1))
+        set_text(ui.GetDlgItem(color, 773), "#1E445A")
         message(ui.GetDlgItem(color, 1), 0xF5)
+        wait(lambda: not ui.IsWindow(color), "picker closed after apply")
         custom = c.create_unicode_buffer("Лунный свет")
         message(ui.GetDlgItem(settings, 722), 12, 0, c.addressof(custom))
-        for control_id, pos in ((730, 80), (731, 90), (732, 39), (733, 13), (734, 21)):
+        ui.SetThreadDpiAwarenessContext(w.HANDLE(-4))
+        header = ui.GetDlgItem(settings, 733)
+        composer = ui.GetDlgItem(settings, 734)
+        canvas = ui.GetDlgItem(settings, 750)
+        def drag_divider(grip, dy):
+            left, top, right, bottom = bounds(grip)
+            x, y = (right-left)//2, (bottom-top)//2
+            message(grip, 0x201, 1, (y << 16) | x)
+            cx, cy, _, _ = bounds(canvas)
+            dest = ((top+y+dy-cy) << 16) | (left+x-cx)
+            message(canvas, 0x200, 1, dest)
+            message(canvas, 0x202, 0, dest)
+        original = (bounds(header), bounds(composer))
+        drag_divider(header, 22)
+        drag_divider(composer, -24)
+        assert bounds(header)[1] > original[0][1] and bounds(composer)[1] < original[1][1]
+        message(ui.GetDlgItem(settings, 757), 0xF5)  # Automatic sizing
+        assert (bounds(header), bounds(composer)) == original
+        drag_divider(composer, -28)
+        message(header, 0x100, 40, 0)  # Down adjusts the focused divider.
+        message(ui.GetDlgItem(settings, 756), 0xF5)
+        assert not ui.IsWindowVisible(header) and not ui.IsWindowVisible(composer)
+        message(ui.GetDlgItem(settings, 755), 0xF5)
+        assert ui.IsWindowVisible(header) and ui.IsWindowVisible(composer)
+        for control_id, pos in ((730, 80), (731, 90), (732, 39)):
             track = ui.GetDlgItem(settings, control_id)
             message(track, 0x405, 1, pos)  # TBM_SETPOS
             message(settings, 0x114, 0, track)
@@ -218,8 +257,9 @@ def scenario(path, env, capture_png=True):
         preset_file = book.with_name("note-presets.ini")
         packed = next(line for line in preset_file.read_text(encoding="utf-8").splitlines() if line.startswith("Values="))
         fields = [int(value) for value in packed.removeprefix("Values=").strip(";").split(";")]
-        assert fields[0] == 0xF4F3EF and fields[10] == 0x1E445A, "independent client palette"
-        select_option(settings, 721, 2)
+        assert len(fields) == 9 and fields[0] == 0x1E445A, "one palette for both screens"
+        assert fields[6] > 0 and fields[7] > 0, "dragged geometry persisted"
+        select_preset(2)
         second_name = c.create_unicode_buffer("Вечер")
         message(ui.GetDlgItem(settings, 722), 12, 0, c.addressof(second_name))
         message(ui.GetDlgItem(settings, 753), 0xF5)
@@ -280,6 +320,9 @@ def scenario(path, env, capture_png=True):
         assert message(ui.GetDlgItem(vw, 120), 0x18B) == 0  # LB_GETCOUNT
         message(vw, 0x10)  # WM_CLOSE, restart the supervisor with the same profile.
         viewer.wait(timeout=10)
+        # Reopen a preset created by the earlier release with a different client palette.
+        original_settings = preset_file.read_text(encoding="utf-8")
+        preset_file.write_text(original_settings.replace(packed, packed + "1;16777215;0;255;", 1), encoding="utf-8")
         viewer = subprocess.Popen([path / "ScreenshoterSupervisor.exe"], env=env)
         vw = wait(lambda: windows(viewer.pid, "ScreenshoterSupervisor"), "viewer restart")[0]
         wait(lambda: ui.IsWindowVisible(ui.GetDlgItem(vw, 126)), "theme options after restart")
@@ -287,7 +330,12 @@ def scenario(path, env, capture_png=True):
         message(ui.GetDlgItem(vw, 127), 0xF5)
         settings = wait(lambda: windows(viewer.pid, "#32770"), "restored preset editor")[0]
         assert text(ui.GetDlgItem(settings, 722)) == custom.value
-        assert message(ui.GetDlgItem(settings, 721), 0x146) == 5
+        assert message(ui.GetDlgItem(settings, 721), 0x18B) == 5  # LB_GETCOUNT
+        color = open_color()
+        assert text(ui.GetDlgItem(color, 773)) == "#1E445A", "legacy presets must keep the supervisor palette"
+        message(ui.GetDlgItem(color, 2), 0xF5)
+        message(ui.GetDlgItem(settings, 752), 0xF5)
+        assert "1;16777215;0;255;" not in preset_file.read_text(encoding="utf-8")
         assert message(ui.GetDlgItem(settings, 731), 0x400) == 90  # TBM_GETPOS
         message(settings, 0x10)
         print("PASS: saved custom default, restored settings, switched one live note on both screens")

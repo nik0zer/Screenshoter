@@ -70,11 +70,11 @@ add_custom_command(OUTPUT "${CONTROL_ARCHIVE}" "${CMAKE_CURRENT_BINARY_DIR}/cont
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/control" VERBATIM)
 add_custom_target(control_archive DEPENDS "${CONTROL_ARCHIVE}" "${CMAKE_CURRENT_BINARY_DIR}/control.h")
 pkg_check_modules(NOTE_ZLIB REQUIRED IMPORTED_TARGET zlib)
-add_library(projection_ui STATIC src/ui/application.cpp src/ui/stop_button.cpp src/ui/supervisor_view.cpp src/ui/projection_notes.cpp src/ui/note_mirror.cpp src/ui/note_presets.cpp src/ui/note_settings.cpp)
+add_library(projection_ui STATIC src/ui/application.cpp src/ui/stop_button.cpp src/ui/supervisor_view.cpp src/ui/projection_notes.cpp src/ui/note_mirror.cpp src/ui/note_presets.cpp src/ui/note_settings.cpp src/ui/note_color_picker.cpp)
 add_dependencies(projection_ui control_archive)
 target_compile_definitions(projection_ui PRIVATE UNICODE _UNICODE NOMINMAX)
 target_include_directories(projection_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(projection_ui PUBLIC projection_media PkgConfig::NOTE_ZLIB "${CONTROL_ARCHIVE}" ws2_32 bcrypt ntdll winmm shell32 dnsapi iphlpapi d2d1 dwrite comctl32 dwmapi advapi32 comdlg32)
+target_link_libraries(projection_ui PUBLIC projection_media PkgConfig::NOTE_ZLIB "${CONTROL_ARCHIVE}" ws2_32 bcrypt ntdll winmm shell32 dnsapi iphlpapi d2d1 dwrite comctl32 dwmapi advapi32 gdiplus)
 target_link_libraries(ScreenshoterClient PRIVATE projection_ui)
 target_link_libraries(ScreenshoterSupervisor PRIVATE projection_ui)
 

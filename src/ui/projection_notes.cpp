@@ -32,6 +32,7 @@ int scale(int value, UINT dpi) {
     return MulDiv(value, dpi, 96);
 }
 LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+LRESULT CALLBACK presetCombo(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 struct Panel {
     const SupervisorColors *chrome = &darkColors;
     HWND h{}, owner{}, edit{}, send{}, close{}, choice{};
@@ -123,7 +124,8 @@ struct Panel {
                        CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED | WS_VSCROLL);
         close = child(L"BUTTON", L"Закрыть", Close, BS_OWNERDRAW);
         if (!edit || !send || !close || !choice ||
-            !SetWindowSubclass(edit, editProc, 1, reinterpret_cast<DWORD_PTR>(this)))
+            !SetWindowSubclass(edit, editProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
+            !SetWindowSubclass(choice, presetCombo, 1, reinterpret_cast<DWORD_PTR>(this)))
             return false;
         SendMessageW(edit, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTILEVELUNDO, 0);
         SendMessageW(edit, EM_EXLIMITTEXT, 0, 0x7ffffffe);
@@ -396,7 +398,7 @@ struct Panel {
         if (bitmap) {
             auto old = SelectObject(dc, bitmap);
             if (begin(dc, {0, 0, w, ht})) {
-                const auto &colors=preset.publishedColors();
+                const auto &colors = preset.colors;
                 target->Clear(D2D1::ColorF(colors.background));
                 target->SetTransform(D2D1::Matrix3x2F::Translation(0, -dip(px(top))) *
                                      D2D1::Matrix3x2F::Scale(rasterScale, rasterScale));
@@ -427,13 +429,20 @@ struct Panel {
                     mx = w / 2, my = ht / 2;
         if (i.CtlID == PresetChoice) {
             const bool sel = i.itemState & ODS_SELECTED;
-            target->Clear(D2D1::ColorF(sel ? chrome->selection : chrome->field));
+            bool closed = i.itemState & ODS_COMBOBOXEDIT;
+            target->Clear(D2D1::ColorF(closed ? chrome->paper : (sel ? chrome->selection : chrome->field)));
+            if (closed) {
+                round(1, 1, w - 1, ht - 1, 6, chrome->field);
+                round(1, 1, w - 1, ht - 1, 6, GetFocus() == choice ? chrome->accent : chrome->line, true);
+                line(w - 15, my - 2, w - 11, my + 2, 1.3f, chrome->muted);
+                line(w - 11, my + 2, w - 7, my - 2, 1.3f, chrome->muted);
+            }
             if (library && i.itemID < library->all().size()) {
                 const auto &p = library->all()[i.itemID];
                 round(7, my - 4, 15, my + 4, 4, p.colors.background);
                 round(7, my - 4, 15, my + 4, 4, chrome->fieldBorder, true);
-                label(p.name.c_str(), body.Get(), D2D1::RectF(21, std::max(0.f, my - 10), w - 2, ht),
-                      chrome->ink);
+                label(p.name.c_str(), body.Get(),
+                      D2D1::RectF(21, std::max(0.f, my - 10), w - (closed ? 20 : 2), ht), chrome->ink);
             } else if (library)
                 label(L"Оформление…", body.Get(), D2D1::RectF(6, std::max(0.f, my - 10), w, ht), chrome->ink);
             end();
@@ -584,6 +593,27 @@ void routeWheel(Panel &p, WPARAM w, LPARAM l) {
     } else {
         p.scrollTo(p.scroll + wheelDistance(w, p.viewport()));
     }
+}
+LRESULT CALLBACK presetCombo(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    if (msg == WM_ERASEBKGND)
+        return TRUE;
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        PAINTSTRUCT ps{};
+        DRAWITEMSTRUCT item{};
+        item.hDC = msg == WM_PAINT ? BeginPaint(h, &ps) : reinterpret_cast<HDC>(w);
+        GetClientRect(h, &item.rcItem);
+        item.CtlID = PresetChoice;
+        item.itemID = UINT(SendMessageW(h, CB_GETCURSEL, 0, 0));
+        item.itemState = ODS_COMBOBOXEDIT;
+        reinterpret_cast<Panel *>(data)->drawAction(item);
+        if (msg == WM_PAINT)
+            EndPaint(h, &ps);
+        return 0;
+    }
+    auto result = DefSubclassProc(h, msg, w, l);
+    if (msg == CB_SETCURSEL || msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_LBUTTONUP)
+        InvalidateRect(h, nullptr, FALSE);
+    return result;
 }
 LRESULT CALLBACK editProc(HWND edit, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
     auto &p = *reinterpret_cast<Panel *>(data);

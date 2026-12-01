@@ -8,29 +8,18 @@
 #include <memory>
 
 namespace {
-using Values = std::array<int, 13>;
+using Values = std::array<int, 9>;
 Values values(const NotePreset &p) {
-    const auto &c = p.publishedColors();
-    return {int(p.colors.background),
-            int(p.colors.bubble),
-            int(p.colors.text),
-            p.viewerOpacity,
-            p.clientOpacity,
-            p.radius,
-            p.headerPercent,
-            p.inputPercent,
-            p.frame,
-            int(p.clientColors.has_value()),
-            int(c.background),
-            int(c.bubble),
-            int(c.text)};
+    return {int(p.colors.background), int(p.colors.bubble), int(p.colors.text),
+            p.viewerOpacity,          p.clientOpacity,      p.radius,
+            p.headerPercent,          p.inputPercent,       p.frame};
 }
 bool valid(const NotePreset &p) {
     return !p.name.empty() && p.name.size() <= 24 &&
            std::none_of(p.name.begin(), p.name.end(), [](wchar_t c) { return iswcntrl(c); }) &&
-           p.colors.valid() && p.publishedColors().valid() && p.viewerOpacity >= 20 &&
-           p.viewerOpacity <= 100 && p.clientOpacity >= 20 && p.clientOpacity <= 100 && p.radius >= 0 &&
-           p.radius <= 56 && (p.headerPercent == 0 || (p.headerPercent >= 8 && p.headerPercent <= 28)) &&
+           p.colors.valid() && p.viewerOpacity >= 20 && p.viewerOpacity <= 100 && p.clientOpacity >= 20 &&
+           p.clientOpacity <= 100 && p.radius >= 0 && p.radius <= 56 &&
+           (p.headerPercent == 0 || (p.headerPercent >= 8 && p.headerPercent <= 28)) &&
            (p.inputPercent == 0 || (p.inputPercent >= 12 && p.inputPercent <= 45)) && p.frame >= 0 &&
            p.frame <= 2;
 }
@@ -70,7 +59,8 @@ void NotePresets::load() {
         gchar *label = g_key_file_get_string(f.get(), g.c_str(), "Name", nullptr);
         gsize n = 0;
         gint *v = g_key_file_get_integer_list(f.get(), g.c_str(), "Values", &n, nullptr);
-        if (label && v && (n == 9 || (n == Values{}.size() && (v[9] == 0 || v[9] == 1)))) {
+        // Earlier presets could include a separate client palette after the first nine values.
+        if (label && v && (n == Values{}.size() || n == 13)) {
             NotePreset p{FromUtf8(label),
                          {unsigned(v[0]), unsigned(v[1]), unsigned(v[2])},
                          v[3],
@@ -79,8 +69,6 @@ void NotePresets::load() {
                          v[6],
                          v[7],
                          v[8]};
-            if (n > 9 && v[9])
-                p.clientColors = NoteColors{unsigned(v[10]), unsigned(v[11]), unsigned(v[12])};
             if (valid(p) && std::none_of(entries.begin(), entries.end(), [&](const auto &e) {
                     return !_wcsicmp(e.name.c_str(), p.name.c_str());
                 }))
