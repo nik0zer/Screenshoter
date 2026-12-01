@@ -460,6 +460,9 @@ LRESULT CALLBACK editProc(HWND edit, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD
         SendMessageW(p.h, WM_CLOSE, 0, 0);
         return 0;
     }
+    // The translated WM_CHAR below owns Enter. Rich Edit can also insert a break on WM_KEYDOWN.
+    if (m == WM_KEYDOWN && w == VK_RETURN)
+        return 0;
     if (m == WM_CHAR && (w == '\r' || w == '\n')) {
         if (w == '\n' || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0)
             SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\r\n"));

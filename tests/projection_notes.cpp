@@ -58,13 +58,22 @@ std::uint64_t historyPixels(HWND panel) {
             hash = (hash ^ (picture.pixels[y * picture.width + x] & 0xffffff)) * 1099511628211ull;
     return hash;
 }
-void enter(HWND edit, int modifier) {
+void enter(ProjectionNotes &notes, HWND edit, int modifier) {
     BYTE keys[256]{}, saved[256]{};
     GetKeyboardState(saved);
     if (modifier)
         keys[modifier] = 0x80;
     SetKeyboardState(keys);
-    SendMessageW(edit, WM_CHAR, L'\r', 1);
+    const LPARAM key = 1 | (static_cast<LPARAM>(MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC)) << 16);
+    PostMessageW(edit, WM_KEYDOWN, VK_RETURN, key);
+    PostMessageW(edit, WM_KEYUP, VK_RETURN, key | 0xc0000000u);
+    MSG msg{};
+    while (PeekMessageW(&msg, edit, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {
+        if (!notes.dialogMessage(msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
     SetKeyboardState(saved);
 }
 void run() {
@@ -84,15 +93,19 @@ void run() {
     require(!IsWindowEnabled(send), "blank draft");
     SetWindowTextW(e, L"Один");
     SendMessageW(e, EM_SETSEL, GetWindowTextLengthW(e), GetWindowTextLengthW(e));
-    enter(e, VK_SHIFT);
+    enter(notes, e, VK_SHIFT);
     SendMessageW(e, WM_CHAR, L'2', 1);
-    enter(e, VK_CONTROL);
+    require(SendMessageW(e, EM_GETLINECOUNT, 0, 0) == 2 && SendMessageW(e, EM_EXLINEFROMCHAR, 0, -1) == 1,
+            "text after Shift+Enter is on the next line");
+    enter(notes, e, VK_CONTROL);
     SendMessageW(e, WM_CHAR, L'3', 1);
+    require(SendMessageW(e, EM_GETLINECOUNT, 0, 0) == 3 && SendMessageW(e, EM_EXLINEFROMCHAR, 0, -1) == 2,
+            "text after Ctrl+Enter is on the next line");
     wchar_t text[64]{};
     GetWindowTextW(e, text, 64);
     require(std::wstring(text) == L"Один\r\n2\r\n3", "both newline shortcuts");
     auto empty = historyPixels(p);
-    enter(e, 0);
+    enter(notes, e, 0);
     require(!GetWindowTextLengthW(e) && !IsWindowEnabled(send) && historyPixels(p) != empty, "Enter appends");
     POINT at{20, 95};
     ClientToScreen(p, &at);
@@ -175,12 +188,12 @@ void run() {
     HWND otherEdit = GetDlgItem(other, 401);
     require(!GetWindowTextLengthW(otherEdit) && historyPixels(other) == empty, "new note starts empty");
     SetWindowTextW(otherEdit, L"Второе окно");
-    enter(otherEdit, 0);
+    enter(notes, otherEdit, 0);
     GetWindowTextW(e, text, 64);
     require(std::wstring(text) == L"Первое окно" && historyPixels(p) == firstHistory,
             "isolated drafts and history");
     SetWindowTextW(otherEdit, blocks.c_str());
-    enter(otherEdit, 0);
+    enter(notes, otherEdit, 0);
     POINT inside{30, 85};
     ClientToScreen(other, &inside);
     auto historyWheel = [&](int delta) {
