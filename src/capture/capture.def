@@ -1,0 +1,4 @@
+LIBRARY ScreenshoterCapture
+EXPORTS
+    CapturePrimary
+    ConfigureCaptureBorder

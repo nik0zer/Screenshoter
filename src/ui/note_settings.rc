@@ -1,0 +1,65 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+#include "note_settings_ids.h"
+#define BUTTON_STYLE BS_OWNERDRAW | WS_TABSTOP
+#define TRACK_STYLE TBS_NOTICKS | WS_TABSTOP
+
+IDD_NOTE_SETTINGS DIALOGEX 0, 0, 478, 258
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+EXSTYLE WS_EX_CONTROLPARENT
+CAPTION "Оформление заметок"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Пресеты", ID_LIBRARY_TITLE, 10, 11, 77, 15
+    LISTBOX ID_PRESETS, 6, 32, 83, 134, LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_TABSTOP | WS_VSCROLL | NOT WS_BORDER, 0
+    LTEXT "Имя пресета", -1, 10, 175, 77, 12
+    EDITTEXT ID_PRESET_NAME, 10, 190, 75, 15, ES_AUTOHSCROLL | NOT WS_BORDER, 0
+    CONTROL "Для новых заметок", ID_DEFAULT_NOTE, "Button", BUTTON_STYLE, 7, 211, 84, 16
+
+    LTEXT "Макет заметки", ID_MODEL_TITLE, 104, 11, 208, 16
+    CONTROL "Супервайзер", ID_VIEWER_TAB, "Button", BUTTON_STYLE, 104, 32, 85, 18
+    CONTROL "Клиент", ID_CLIENT_TAB, "Button", BUTTON_STYLE, 192, 32, 60, 18
+    CONTROL "Макет заметки", ID_PREVIEW, "Static", SS_OWNERDRAW | SS_NOTIFY | WS_CLIPSIBLINGS, 104, 56, 208, 149
+    CONTROL "Высота заголовка", ID_HEADER, "Button", BUTTON_STYLE, 104, 70, 38, 9
+    CONTROL "Высота поля ввода", ID_INPUT, "Button", BUTTON_STYLE, 104, 142, 38, 9
+    LTEXT "Потяните границу заголовка или поля ввода.", ID_HELP_LAYOUT, 104, 210, 156, 23
+    CONTROL "Авторазмер", ID_AUTO_LAYOUT, "Button", BUTTON_STYLE, 260, 207, 52, 16
+
+    LTEXT "Цвета заметки", ID_COLORS_TITLE, 326, 11, 142, 16
+    CONTROL "Фон", ID_BG_COLOR, "Button", BUTTON_STYLE, 326, 31, 142, 18
+    CONTROL "Сообщение", ID_BUBBLE_COLOR, "Button", BUTTON_STYLE, 326, 52, 142, 18
+    CONTROL "Текст", ID_TEXT_COLOR, "Button", BUTTON_STYLE, 326, 73, 142, 18
+    LTEXT "Тема редактора", -1, 326, 102, 142, 12
+    CONTROL "Авто", ID_FRAME_AUTO, "Button", BUTTON_STYLE, 326, 116, 35, 16
+    CONTROL "Светлая", ID_FRAME_LIGHT, "Button", BUTTON_STYLE, 363, 116, 49, 16
+    CONTROL "Тёмная", ID_FRAME_DARK, "Button", BUTTON_STYLE, 414, 116, 54, 16
+    LTEXT "Непрозрачность у меня", -1, 326, 142, 109, 12
+    RTEXT "", ID_VALUE_FIRST, 437, 142, 31, 12
+    CONTROL "Непрозрачность у меня", ID_VIEW_ALPHA, "msctls_trackbar32", TRACK_STYLE, 326, 154, 142, 12
+    LTEXT "Непрозрачность у клиента", -1, 326, 171, 112, 12
+    RTEXT "", 741, 439, 171, 29, 12
+    CONTROL "Непрозрачность у клиента", ID_CLIENT_ALPHA, "msctls_trackbar32", TRACK_STYLE, 326, 183, 142, 12
+    LTEXT "Скругление", -1, 326, 200, 101, 12
+    RTEXT "", 742, 430, 200, 38, 12
+    CONTROL "Скругление", ID_RADIUS, "msctls_trackbar32", TRACK_STYLE, 326, 212, 142, 12
+
+    LTEXT "", ID_RESULT_NOTE, 104, 236, 178, 15
+    CONTROL "Сохранить копию", ID_COPY_NOTE, "Button", BUTTON_STYLE, 302, 232, 89, 19
+    CONTROL "Сохранить", ID_SAVE_NOTE, "Button", BUTTON_STYLE, 396, 232, 72, 19
+END
+
+IDD_NOTE_COLOR DIALOGEX 0, 0, 201, 202
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Цвет заметки"
+FONT 9, "Segoe UI"
+BEGIN
+    CONTROL "Насыщенность и яркость", ID_COLOR_SV, "Static", SS_OWNERDRAW | SS_NOTIFY | WS_TABSTOP, 12, 12, 177, 103
+    CONTROL "Цветовой тон", ID_COLOR_HUE, "Static", SS_OWNERDRAW | SS_NOTIFY | WS_TABSTOP, 12, 121, 177, 13
+    LTEXT "HEX", -1, 12, 150, 23, 12
+    CONTROL "Образец цвета", ID_COLOR_SAMPLE, "Static", SS_OWNERDRAW, 37, 145, 19, 17
+    EDITTEXT ID_COLOR_HEX, 61, 146, 124, 15, ES_AUTOHSCROLL | NOT WS_BORDER, 0
+    LTEXT "", ID_COLOR_ERROR, 12, 163, 177, 10
+    CONTROL "Отмена", IDCANCEL, "Button", BUTTON_STYLE, 57, 178, 61, 17
+    CONTROL "Готово", IDOK, "Button", BUTTON_STYLE, 123, 178, 66, 17
+END
